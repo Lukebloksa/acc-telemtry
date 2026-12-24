@@ -1,34 +1,70 @@
+//! Výběr dvou kol, která se porovnávají.
+
 use acc_telemetrie_core::lap::{LapInfo, LapKind};
 use eframe::egui::{
-    Align, Color32, FontId, Label, Layout, Response, RichText, Role, ScrollArea, Sense, Stroke, Ui, UiBuilder,
-    WidgetInfo, vec2,
+    Align2, Color32, Popup, Response, Role, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui, WidgetInfo, pos2, vec2,
 };
 
 use crate::{
     format::{lap_time, signed_seconds},
     session::Session,
-    theme::{body, condensed, palette},
+    theme::{Palette, body, condensed, palette, semibold},
 };
 
-const ROW_HEIGHT: f32 = 30.0;
-const CHOICE_WIDTH: f32 = 30.0;
+const ROW_HEIGHT: f32 = 32.0;
+const LIST_WIDTH: f32 = 292.0;
 
-pub fn show(ui: &mut Ui, session: &mut Session) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Mine,
+    Reference,
+}
+
+/// Tlačítko v barvě auta, po kliknutí rozbalí seznam kol.
+pub fn picker(ui: &mut Ui, session: &mut Session, side: Side) {
     let p = palette(ui);
-    ui.horizontal(|ui| {
-        ui.heading("Laps");
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.add_sized([CHOICE_WIDTH, 16.0], label("Ref".into(), body(13.0), p.reference));
-            ui.add_sized([CHOICE_WIDTH, 16.0], label("Mine".into(), body(13.0), p.mine));
-        });
-    });
+    let Some(comparison) = &session.comparison else { return };
+    let (lap, color, role) = match side {
+        Side::Mine => (&comparison.mine, p.mine, "My lap"),
+        Side::Reference => (&comparison.reference, p.reference, "Compared with"),
+    };
+    let title = format!("Lap {}  {}", lap.lap_number, lap_time(lap.lap_time_ms));
+    let text = ui.painter().layout_no_wrap(title.clone(), condensed(20.0), p.ink);
+    let (rect, response) = ui.allocate_exact_size(vec2(text.size().x + 48.0, 34.0), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::ComboBox, true, format!("{role}: {title}")));
+    let painter = ui.painter();
+    let active = response.hovered()
+        || response.has_focus()
+        || Popup::is_id_open(ui.ctx(), Popup::default_response_id(&response));
+    painter.rect_filled(rect, 0.0, if active { p.line } else { p.background });
+    painter.rect_filled(rect.with_max_x(rect.left() + 5.0), 0.0, color);
+    painter.galley(rect.left_center() + vec2(15.0, -text.size().y / 2.0), text, p.ink);
+    arrow(painter, rect.right_center() - vec2(15.0, 0.0), p.muted);
+    painter.rect_stroke(rect, 0.0, Stroke::new(1.0, p.edge), StrokeKind::Inside);
+    let response = response.on_hover_text(role);
+    Popup::menu(&response).width(LIST_WIDTH).show(|ui| list(ui, session, side));
+}
 
+fn arrow(painter: &eframe::egui::Painter, center: eframe::egui::Pos2, color: Color32) {
+    let points = [vec2(-4.5, -2.5), vec2(4.5, -2.5), vec2(0.0, 3.0)].map(|v| center + v).to_vec();
+    painter.add(Shape::convex_polygon(points, color, Stroke::NONE));
+}
+
+fn list(ui: &mut Ui, session: &mut Session, side: Side) {
+    let p = palette(ui);
     let best = session.best_time_ms();
     let laps = session.laps.clone();
-    ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+    ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+        ui.set_width(LIST_WIDTH);
         ui.spacing_mut().item_spacing.y = 0.0;
         for lap in &laps {
-            row(ui, session, lap, best);
+            if row(ui, session, lap, best, side, p).clicked() {
+                match side {
+                    Side::Mine => session.pick_mine(&lap.id),
+                    Side::Reference => session.pick_reference(&lap.id),
+                }
+                ui.close();
+            }
         }
         if session.damaged > 0 {
             ui.add_space(8.0);
@@ -37,52 +73,39 @@ pub fn show(ui: &mut Ui, session: &mut Session) {
     });
 }
 
-fn row(ui: &mut Ui, session: &mut Session, lap: &LapInfo, best: Option<i32>) {
-    let p = palette(ui);
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::hover());
-    ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, p.line));
+fn row(ui: &mut Ui, session: &Session, lap: &LapInfo, best: Option<i32>, side: Side, p: &Palette) -> Response {
     let selectable = session.can_compare(lap);
-    let ink = if selectable { p.ink } else { p.muted };
-
-    let mut row =
-        ui.new_child(UiBuilder::new().id_salt(&lap.id).max_rect(rect).layout(Layout::left_to_right(Align::Center)));
-    let ui = &mut row;
-    ui.spacing_mut().item_spacing.x = 8.0;
-    ui.add_sized([22.0, ROW_HEIGHT], label(lap.lap_number.to_string(), condensed(17.0), p.muted));
-    ui.label(RichText::new(lap_time(lap.lap_time_ms)).font(condensed(18.0)).color(ink)).on_hover_ui(|ui| {
-        ui.label(details(lap));
+    let sense = if selectable { Sense::click() } else { Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), sense);
+    let selected = match side {
+        Side::Mine => session.is_mine(lap),
+        Side::Reference => session.is_reference(lap),
+    };
+    let time = lap_time(lap.lap_time_ms);
+    response.widget_info(|| {
+        WidgetInfo::selected(Role::MenuItemRadio, selectable, selected, format!("Choose lap {}", lap.lap_number))
     });
-    ui.label(RichText::new(note(lap, best)).font(body(13.0)).color(p.muted));
-
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        if !selectable {
-            return;
-        }
-        let number = lap.lap_number;
-        if choice(ui, session.is_reference(lap), p.reference, &format!("Compare with lap {number}")).clicked() {
-            session.pick_reference(&lap.id);
-        }
-        if choice(ui, session.is_mine(lap), p.mine, &format!("Use lap {number} as mine")).clicked() {
-            session.pick_mine(&lap.id);
-        }
-    });
-}
-
-fn label(text: String, font: FontId, color: Color32) -> Label {
-    Label::new(RichText::new(text).font(font).color(color))
-}
-
-/// Kulaté tlačítko v barvě kola, vybrané je vyplněné.
-fn choice(ui: &mut Ui, selected: bool, color: Color32, name: &str) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(CHOICE_WIDTH, ROW_HEIGHT), Sense::click());
-    response.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, selected, name));
-    let radius = if response.hovered() || response.has_focus() { 8.0 } else { 7.0 };
-    let outline = if selected || response.hovered() || response.has_focus() { color } else { palette(ui).road };
-    ui.painter().circle_stroke(rect.center(), radius, Stroke::new(2.0, outline));
-    if selected {
-        ui.painter().circle_filled(rect.center(), 4.0, color);
+    let painter = ui.painter();
+    if selected || (selectable && (response.hovered() || response.has_focus())) {
+        painter.rect_filled(rect, 0.0, p.line.gamma_multiply(if selected { 1.0 } else { 0.5 }));
     }
-    response.on_hover_text(name)
+    // Barevný proužek ukazuje, které kolo je teď které auto.
+    let owner = if session.is_mine(lap) {
+        Some(p.mine)
+    } else if session.is_reference(lap) {
+        Some(p.reference)
+    } else {
+        None
+    };
+    if let Some(color) = owner {
+        painter.rect_filled(rect.with_max_x(rect.left() + 5.0), 0.0, color);
+    }
+    let ink = if selectable { p.ink } else { p.muted };
+    let y = rect.center().y;
+    painter.text(pos2(rect.left() + 34.0, y), Align2::RIGHT_CENTER, lap.lap_number, semibold(14.0), p.muted);
+    painter.text(pos2(rect.left() + 50.0, y), Align2::LEFT_CENTER, time, condensed(18.0), ink);
+    painter.text(pos2(rect.right() - 12.0, y), Align2::RIGHT_CENTER, note(lap, best), body(14.0), p.muted);
+    response.on_hover_text(details(lap))
 }
 
 fn note(lap: &LapInfo, best: Option<i32>) -> String {

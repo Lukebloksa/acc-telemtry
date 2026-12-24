@@ -201,7 +201,7 @@ pub fn conditions(p: &PhysicsPage, g: &GraphicsPage, s: &StaticPage) -> Conditio
 
 pub fn frame(time: f64, p: &PhysicsPage, g: &GraphicsPage, conditions: std::sync::Arc<Conditions>) -> Frame {
     let cars = g.active_cars.clamp(0, MAX_CARS as i32) as usize;
-    let [x, _, z] =
+    let [x, y, z] =
         g.car_id[..cars].iter().position(|&id| id == g.player_car_id).map_or([0.0; 3], |i| g.car_coordinates[i]);
 
     Frame {
@@ -218,6 +218,7 @@ pub fn frame(time: f64, p: &PhysicsPage, g: &GraphicsPage, conditions: std::sync
             in_pits: g.is_in_pit != 0 || g.is_in_pit_lane != 0,
             position: g.normalized_car_position,
             x,
+            y,
             z,
             speed_kmh: p.speed_kmh,
             gas: p.gas,
@@ -515,7 +516,7 @@ pub(crate) mod tests {
         let frame = frame(1.5, &p, &g, Arc::new(conditions(&p, &g, &s)));
         assert_eq!(frame.status, GameStatus::Live);
         assert_eq!(frame.sample.gear, 4);
-        assert_eq!((frame.sample.x, frame.sample.z), (10.0, 30.0));
+        assert_eq!((frame.sample.x, frame.sample.y, frame.sample.z), (10.0, 20.0, 30.0));
         assert!(frame.sample.in_pits && frame.sample.is_valid_lap);
         assert_eq!(frame.conditions.car, "mercedes_amg_gt3");
         assert_eq!(frame.conditions.track_status, "OPTIMUM");

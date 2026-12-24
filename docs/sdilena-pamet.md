@@ -36,5 +36,6 @@ Ve všem, co aplikace čte, se shodují v pořadí i velikosti. Neshody:
 - [ ] Jestli hra započítá i neplatné kolo.
 - [ ] Rozsah volantu (`steerAngle`) a směr spojky (`clutch`).
 - [ ] Jednotky a význam `tc`, `abs`, `tcinAction` a `absInAction`. Ukládají se všechny čtyři tak, jak přijdou.
-- [ ] Mapa není zrcadlově převrácená.
+- [ ] Mapa ani 3D trať nejsou zrcadlově převrácené.
+- [ ] Výška `y` v `carCoordinates` je v metrech a kopce ve 3D sedí s hrou.
 - [ ] Vliv na FPS.

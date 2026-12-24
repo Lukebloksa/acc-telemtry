@@ -11,8 +11,9 @@ const ROW_HEIGHT: f32 = 28.0;
 /// S méně koly se nedá říct, jestli se chyba opakuje.
 const MIN_LAPS_FOR_REPEATS: usize = 3;
 
-pub fn show(ui: &mut Ui, session: &mut Session) {
-    let Some(comparison) = &session.comparison else { return };
+/// Vrátí `true`, když si člověk vybral zatáčku, aby se souboj v ní hned pustil.
+pub fn show(ui: &mut Ui, session: &mut Session) -> bool {
+    let Some(comparison) = &session.comparison else { return false };
     let p = palette(ui);
     ui.heading("Corners by time lost");
 
@@ -37,9 +38,9 @@ pub fn show(ui: &mut Ui, session: &mut Session) {
             }
         }
     });
-    if let Some(index) = clicked {
-        session.toggle_corner(index);
-    }
+    let Some(index) = clicked else { return false };
+    session.toggle_corner(index);
+    session.view.corner.is_some()
 }
 
 fn row(ui: &mut Ui, result: &CornerResult, largest: f32, selected: bool) -> bool {
@@ -53,13 +54,7 @@ fn row(ui: &mut Ui, result: &CornerResult, largest: f32, selected: bool) -> bool
     }
     painter.hline(rect.x_range(), rect.top(), Stroke::new(1.0, p.line));
 
-    let color = if result.loss > 0.005 {
-        p.loss
-    } else if result.loss < -0.005 {
-        p.gain
-    } else {
-        p.muted
-    };
+    let color = p.of_loss(result.loss, 0.005);
     let font = if selected { semibold(15.0) } else { body(15.0) };
     painter.text(rect.left_center() + vec2(6.0, 0.0), Align2::LEFT_CENTER, name, font, p.ink);
     let text = signed_seconds(result.loss, 2);

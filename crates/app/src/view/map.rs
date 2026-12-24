@@ -51,18 +51,20 @@ pub fn show(ui: &mut Ui, comparison: &Comparison, view: &mut View, height: f32) 
 
     labels(&painter, response.rect, comparison, &points, p);
 
-    if let Some(pointer) = response.interact_pointer_pos().or_else(|| response.hover_pos()) {
+    if let Some(pointer) = response.interact_pointer_pos() {
         let nearest = points
             .iter()
             .enumerate()
             .min_by(|(_, a), (_, b)| a.distance_sq(pointer).total_cmp(&b.distance_sq(pointer)));
         if let Some((i, point)) = nearest
-            && (response.dragged() || response.clicked() || point.distance(pointer) < 24.0)
+            && point.distance(pointer) < 60.0
         {
-            view.cursor = i;
+            view.position = i as f32;
         }
     }
-    painter.circle(points[view.cursor], 6.0, p.ink, Stroke::new(2.5, p.background));
+    let at = comparison.positions(view).map(|at| points[(at.round() as usize).min(SEGMENTS)]);
+    painter.circle(at[1], 6.0, p.reference, Stroke::new(2.0, p.background));
+    painter.circle(at[0], 6.0, p.mine, Stroke::new(2.0, p.background));
 }
 
 fn loss_color(p: &Palette, loss: f32) -> Color32 {

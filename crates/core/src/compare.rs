@@ -18,6 +18,8 @@ pub struct Trace {
     pub steer: Vec<f32>,
     pub gear: Vec<f32>,
     pub x: Vec<f32>,
+    /// Výška trati. U starších kol jsou tu nuly.
+    pub y: Vec<f32>,
     pub z: Vec<f32>,
     /// Délka kola v metrech spočítaná z rychlosti a času.
     pub length_m: f32,
@@ -72,6 +74,7 @@ impl Trace {
             steer: resample(channel::STEER, false)?,
             gear: resample(channel::GEAR, true)?,
             x: resample(channel::X, false)?,
+            y: resample(channel::Y, false).unwrap_or_else(|| vec![0.0; SEGMENTS + 1]),
             z: resample(channel::Z, false)?,
             length_m,
         })
@@ -81,10 +84,33 @@ impl Trace {
         self.time[SEGMENTS]
     }
 
+    /// Čas od startu v místě `at`, které může ležet i mezi dvěma body.
+    pub fn time_at(&self, at: f32) -> f32 {
+        value_at(&self.time, at)
+    }
+
+    /// Kde bylo auto `seconds` od startu. Opak [`Self::time_at`].
+    pub fn index_at(&self, seconds: f32) -> f32 {
+        let next = self.time.partition_point(|t| *t <= seconds);
+        if next == 0 {
+            return 0.0;
+        }
+        let Some(after) = self.time.get(next) else { return SEGMENTS as f32 };
+        let before = self.time[next - 1];
+        (next - 1) as f32 + (seconds - before) / (after - before)
+    }
+
     /// Kolik metrů od startu leží bod `index`.
     pub fn metres(&self, index: usize) -> f32 {
         index as f32 / SEGMENTS as f32 * self.length_m
     }
+}
+
+/// Hodnota sloupce z [`Trace`] v místě `at`, mezi body úměrně.
+pub fn value_at(values: &[f32], at: f32) -> f32 {
+    let at = at.clamp(0.0, (values.len() - 1) as f32);
+    let i = (at as usize).min(values.len() - 2);
+    values[i] + (values[i + 1] - values[i]) * (at - i as f32)
 }
 
 /// Přepočítá hodnoty na pevná místa trati. `step` bere poslední známou hodnotu, hodí se pro kvalt.
@@ -193,6 +219,16 @@ pub(crate) mod tests {
         let local = local_loss(&loss, b.length_m);
         assert!(local[SEGMENTS / 4].abs() < 0.2);
         assert!((local[SEGMENTS * 3 / 4] - 2.5).abs() < 0.2);
+    }
+
+    #[test]
+    fn time_and_place_convert_both_ways() {
+        let trace = Trace::new(&lap(4000.0, |p| 120.0 + 60.0 * p)).unwrap();
+        for at in [0.0, 0.4, 700.25, 1999.9] {
+            assert!((trace.index_at(trace.time_at(at)) - at).abs() < 0.05);
+        }
+        assert_eq!(trace.index_at(-1.0), 0.0);
+        assert_eq!(trace.index_at(1e6), SEGMENTS as f32);
     }
 
     #[test]

@@ -43,6 +43,8 @@ pub struct Sample {
     /// Pozice na trati, 0 = start, 1 = cíl.
     pub position: f32,
     pub x: f32,
+    /// Nadmořská výška v metrech.
+    pub y: f32,
     pub z: f32,
     pub speed_kmh: f32,
     pub gas: f32,

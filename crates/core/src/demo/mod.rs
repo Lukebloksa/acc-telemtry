@@ -1,18 +1,24 @@
-//! Ukázková jízda: Mercedes-AMG GT3 na Spa. Tvar trati je skutečný, jízdní data jsou vymyšlená.
+//! Ukázková jízda: Mercedes-AMG GT3 na Spa. Tvar trati je skutečný, jízdní data a stopa jsou
+//! vymyšlené a výška trati je odhad.
+
+mod line;
 
 use std::{io, sync::Arc, time::Duration};
 
 use serde::Deserialize;
 
+use self::line::{Centre, spline};
 use crate::{
     frame::{Conditions, Frame, GameStatus, Sample},
     source::TelemetrySource,
 };
 
-const DATA: &str = include_str!("../assets/ukazka-spa.json");
+const DATA: &str = include_str!("../../assets/ukazka-spa.json");
 const FRAMES_PER_SECOND: f64 = 60.0;
 /// Po kolika snímcích si ukázka odpočine. Jízda tak běží asi 80krát rychleji.
 const FRAMES_PER_TICK: u64 = 80;
+/// Kolo, proti kterému se počítá, kde ostatní jedou horší stopou.
+const FASTEST_LAP: i32 = 6;
 const PIT_LANE: f32 = 0.05;
 /// Poslední část po projetí cílem, aby se stihlo uzavřít poslední kolo.
 const COOL_DOWN_SECONDS: f64 = 2.0;
@@ -38,6 +44,9 @@ struct Profile {
 
 struct DemoLap {
     profile: usize,
+    /// Stopa kola v každém bodě trati.
+    x: Vec<f32>,
+    z: Vec<f32>,
     /// Kolikrát je kolo pomalejší než jeho předloha.
     slowdown: f64,
     out_lap: bool,
@@ -55,6 +64,7 @@ impl DemoLap {
 
 pub struct DemoSource {
     data: Data,
+    height: Vec<f32>,
     laps: Vec<DemoLap>,
     conditions: Arc<Conditions>,
     lap: usize,
@@ -66,8 +76,15 @@ pub struct DemoSource {
 impl Default for DemoSource {
     fn default() -> Self {
         let data: Data = serde_json::from_str(DATA).expect("ukázková data jsou součástí programu");
+        let centre = Centre::new(&data.x, &data.y);
+        let racing_line = centre.racing_line();
+        let profile_of = |number: i32| data.laps.iter().position(|l| l.number == number).expect("předloha kola");
+        let fastest = &data.laps[profile_of(FASTEST_LAP)].speed;
+        let height: Vec<f32> = (0..data.x.len()).map(|i| line::height(i as f32 * data.step_m)).collect();
+        let height = line::smooth(&height, 12);
         let lap = |number: i32, target_seconds: Option<f64>| {
-            let profile = data.laps.iter().position(|l| l.number == number).expect("předloha kola");
+            let profile = profile_of(number);
+            let (x, z) = centre.lap_line(&racing_line, &data.laps[profile].speed, fastest, number);
             let mut times = vec![0.0];
             for speed in &data.laps[profile].speed {
                 let metres_per_second = f64::from(*speed) / 36.0;
@@ -75,7 +92,7 @@ impl Default for DemoSource {
             }
             let slowdown = target_seconds.map_or(1.0, |t| t / times[times.len() - 1]);
             times.iter_mut().for_each(|t| *t *= slowdown);
-            DemoLap { profile, slowdown, out_lap: false, in_lap: false, cut_track: false, times }
+            DemoLap { profile, x, z, slowdown, out_lap: false, in_lap: false, cut_track: false, times }
         };
         let laps = vec![
             DemoLap { out_lap: true, ..lap(2, Some(161.306)) },
@@ -95,7 +112,7 @@ impl Default for DemoSource {
             road_temperature: 28.0,
             ..Conditions::default()
         });
-        Self { data, laps, conditions, lap: 0, lap_start: 0.0, frame: 0, finished: false }
+        Self { data, height, laps, conditions, lap: 0, lap_start: 0.0, frame: 0, finished: false }
     }
 }
 
@@ -168,8 +185,9 @@ impl DemoSource {
             is_valid_lap: !(lap.cut_track && position > 0.36),
             in_pits: (lap.out_lap && position < PIT_LANE) || (lap.in_lap && position > 1.0 - PIT_LANE),
             position,
-            x: mix(&self.data.x),
-            z: mix(&self.data.y),
+            x: spline(&lap.x, i, part),
+            y: spline(&self.height, i, part),
+            z: spline(&lap.z, i, part),
             speed_kmh,
             gas,
             brake,

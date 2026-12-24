@@ -3,7 +3,7 @@
 use std::{collections::HashMap, io, ops::RangeInclusive, sync::Arc};
 
 use acc_telemetrie_core::{
-    compare::{SEGMENTS, Trace, local_loss, time_loss},
+    compare::{SEGMENTS, Trace, local_loss, time_loss, value_at},
     corners::{Corner, CornerFacts, corner_facts, corner_loss, find_corners},
     lap::LapInfo,
     store::LapStore,
@@ -34,14 +34,25 @@ pub struct Session {
     pub view: View,
 }
 
-/// Co je zrovna vidět v grafech a kde je ukazatel. Místa jsou čísla bodů v [`Trace`].
+/// Co je zrovna vidět v grafech a kam došlo přehrávání. Místa jsou čísla bodů v [`Trace`].
 pub struct View {
-    pub cursor: usize,
+    /// Kde je moje auto, i mezi dvěma body.
+    pub position: f32,
     pub range: RangeInclusive<usize>,
     pub corner: Option<usize>,
 }
 
 impl View {
+    /// Místo, ze kterého obě auta vyjedou zároveň: začátek vybrané zatáčky, jinak start kola.
+    pub fn level_at(&self) -> usize {
+        if self.corner.is_some() { *self.range.start() } else { 0 }
+    }
+
+    /// Bod trati nejblíž mému autu.
+    pub fn cursor(&self) -> usize {
+        (self.position.round().max(0.0) as usize).min(SEGMENTS)
+    }
+
     pub fn show_all(&mut self) {
         self.range = 0..=SEGMENTS;
         self.corner = None;
@@ -59,6 +70,27 @@ pub struct Comparison {
     pub corners: Vec<CornerResult>,
     /// Kolik platných kol se kromě srovnávacího porovnalo.
     pub compared_laps: usize,
+}
+
+impl Comparison {
+    /// Kde jsou obě auta ve chvíli, kdy je moje na `view.position`.
+    pub fn positions(&self, view: &View) -> [f32; 2] {
+        let level = view.level_at() as f32;
+        let elapsed = self.mine_trace.time_at(view.position) - self.mine_trace.time_at(level);
+        [view.position, self.reference_trace.index_at(self.reference_trace.time_at(level) + elapsed)]
+    }
+
+    /// Zatáčka, ve které auto právě je. Úseky na sebe navazují, dlouhá rovinka mezi nimi ale zatáčka není.
+    pub fn corner_at(&self, cursor: usize) -> Option<&CornerResult> {
+        let result = self.corners.iter().find(|c| (c.corner.start..=c.corner.end).contains(&cursor))?;
+        let metres = self.reference_trace.metres(cursor) - self.reference_trace.metres(result.corner.apex);
+        (-300.0..=220.0).contains(&metres).then_some(result)
+    }
+
+    /// O kolik sekund je moje auto pozadu od místa, kde vyjela obě zároveň.
+    pub fn gap_seconds(&self, view: &View) -> f32 {
+        value_at(&self.loss, view.position) - self.loss[view.level_at()]
+    }
 }
 
 pub struct CornerResult {
@@ -84,7 +116,7 @@ impl Session {
             reference: None,
             picked: false,
             comparison: None,
-            view: View { cursor: 0, range: 0..=SEGMENTS, corner: None },
+            view: View { position: 0.0, range: 0..=SEGMENTS, corner: None },
         };
         session.reload()?;
         Ok(session)
@@ -185,6 +217,12 @@ impl Session {
         self.compare();
     }
 
+    /// Nejrychlejší načtené kolo a jeho označení. Staví se podle něj 3D trať, ať se nemění s výběrem.
+    pub fn fastest(&self) -> Option<(&str, &Arc<Trace>)> {
+        let fastest = self.traces.iter().min_by(|a, b| a.1.lap_time().total_cmp(&b.1.lap_time()))?;
+        Some((fastest.0, fastest.1))
+    }
+
     /// Čas nejrychlejšího platného kola.
     pub fn best_time_ms(&self) -> Option<i32> {
         self.laps.iter().filter(|l| l.is_usable()).map(|l| l.lap_time_ms).min()
@@ -207,7 +245,7 @@ impl Session {
         let (reference, reference_trace) = find(&self.reference)?;
 
         // Zatáčky hledáme vždy v nejrychlejším kole, ať se nemění podle toho, co je vybrané.
-        let fastest = self.traces.values().min_by(|a, b| a.lap_time().total_cmp(&b.lap_time()))?;
+        let (_, fastest) = self.fastest()?;
         let loss = time_loss(&mine_trace, &reference_trace);
         let others: Vec<Vec<f32>> = self
             .traces
@@ -250,7 +288,7 @@ impl Session {
         let lead = exit / 9;
         // První úsek začíná už na startu, u něj ukážeme všechno.
         self.view.range = corner.start.saturating_sub(lead)..=corner.end.min(corner.apex + exit).min(SEGMENTS);
-        self.view.cursor = corner.apex;
+        self.view.position = *self.view.range.start() as f32;
         self.view.corner = Some(index);
     }
 }

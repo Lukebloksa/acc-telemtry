@@ -2,13 +2,15 @@ use std::ops::RangeInclusive;
 
 use acc_telemetrie_core::compare::{SEGMENTS, Trace};
 use eframe::egui::{
-    Align, Align2, Color32, Layout, Mesh, Painter, Pos2, Rect, RichText, Sense, Shape, Stroke, Ui, pos2, remap, vec2,
+    Align, Align2, Color32, Label, Layout, Mesh, Painter, PointerButton, Pos2, Rect, RichText, Sense, Shape, Stroke,
+    Ui, pos2, remap, vec2,
 };
 
 use crate::{
     format::signed_seconds,
     session::{Comparison, Session},
     theme::{Palette, body, palette, semibold},
+    view::controls,
 };
 
 const AXIS_WIDTH: f32 = 42.0;
@@ -37,15 +39,19 @@ enum Axis {
     Symmetric(f32),
 }
 
-const LOSS_HEIGHT: f32 = 1.2;
+const LOSS_HEIGHT: f32 = 1.5;
 const CHARTS: &[Chart] = &[
-    Chart { name: "Speed", unit: "km/h", column: |t| &t.speed, scale: 1.0, axis: Axis::Fit(50.0), height: 2.2 },
+    Chart { name: "Speed", unit: "km/h", column: |t| &t.speed, scale: 1.0, axis: Axis::Fit(50.0), height: 1.9 },
     Chart { name: "Throttle", unit: "%", column: |t| &t.gas, scale: 100.0, axis: Axis::Percent, height: 1.0 },
     Chart { name: "Brake", unit: "%", column: |t| &t.brake, scale: 100.0, axis: Axis::Percent, height: 1.0 },
     Chart { name: "Steering", unit: "%", column: |t| &t.steer, scale: 100.0, axis: Axis::Symmetric(10.0), height: 1.0 },
 ];
 
-pub fn show(ui: &mut Ui, session: &mut Session) {
+/// Od jaké výšky se vejdou všechny grafy a od jaké aspoň pedály. V nižším okně zbyde jen ztráta a rychlost.
+const ALL_CHARTS_HEIGHT: f32 = 400.0;
+const PEDALS_HEIGHT: f32 = 235.0;
+
+pub fn show(ui: &mut Ui, session: &mut Session, playing: &mut bool) {
     let Some(comparison) = &session.comparison else { return };
     let p = palette(ui);
     let view = &mut session.view;
@@ -57,33 +63,47 @@ pub fn show(ui: &mut Ui, session: &mut Session) {
             None => "Selected section",
         };
         ui.heading(title);
-        ui.colored_label(p.muted, position_text(comparison, view.cursor, view.corner.is_none()));
+        ui.colored_label(p.muted, position_text(comparison, view.cursor(), view.corner.is_none()));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if view.range != (0..=SEGMENTS) && ui.button("Show full lap").clicked() {
+            if view.range != (0..=SEGMENTS) && controls::button(ui, "Show full lap").clicked() {
                 view.show_all();
             }
-            ui.label(RichText::new("Scroll to zoom, drag to move").font(body(13.0)).color(p.muted));
+            let hint = "Click or drag to move the cars, scroll to zoom, right-drag to pan";
+            ui.add(Label::new(RichText::new(hint).font(body(13.0)).color(p.muted)).truncate());
         });
     });
 
     let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
-    let total: f32 = LOSS_HEIGHT + CHARTS.iter().map(|c| c.height).sum::<f32>();
-    let axis_label = 18.0;
+    let count = match response.rect.height() {
+        h if h >= ALL_CHARTS_HEIGHT => CHARTS.len(),
+        h if h >= PEDALS_HEIGHT => CHARTS.len() - 1,
+        _ => 1,
+    };
+    let charts = &CHARTS[..count];
+    let total: f32 = LOSS_HEIGHT + charts.iter().map(|c| c.height).sum::<f32>();
+    let axis_label = 36.0;
     let unit = (response.rect.height() - axis_label) / total;
     let plot_x = response.rect.left() + AXIS_WIDTH..=response.rect.right() - 4.0;
 
+    let part_at = |x: f32| ((x - plot_x.start()) / (plot_x.end() - plot_x.start())).clamp(0.0, 1.0);
+    let place_at = |range: &RangeInclusive<usize>, x: f32| {
+        *range.start() as f32 + part_at(x) * (range.end() - range.start()) as f32
+    };
     if let Some(pointer) = response.hover_pos() {
         let (scroll, zoom) = ui.input(|i| (i.smooth_scroll_delta().y, i.zoom_delta()));
         let factor = zoom * (scroll * 0.003).exp();
-        let part = ((pointer.x - plot_x.start()) / (plot_x.end() - plot_x.start())).clamp(0.0, 1.0);
         if (factor - 1.0).abs() > 0.001 {
-            view.range = zoomed(&view.range, part, factor);
+            view.range = zoomed(&view.range, part_at(pointer.x), factor);
             view.corner = None;
         }
-        let length = (view.range.end() - view.range.start()) as f32;
-        view.cursor = (*view.range.start() as f32 + part * length).round() as usize;
     }
-    if response.dragged() && view.range != (0..=SEGMENTS) {
+    let scrubbing = response.dragged_by(PointerButton::Primary) || response.clicked();
+    if scrubbing && let Some(pointer) = response.interact_pointer_pos() {
+        view.position = place_at(&view.range, pointer.x);
+        *playing &= !response.dragged();
+    }
+    let panning = [PointerButton::Secondary, PointerButton::Middle].iter().any(|b| response.dragged_by(*b));
+    if panning && view.range != (0..=SEGMENTS) {
         let length = view.range.end() - view.range.start();
         let shift = -response.drag_delta().x / (plot_x.end() - plot_x.start()) * length as f32;
         // Zbytek po zaokrouhlení si pamatujeme, jinak by se při pomalém tažení graf nehnul.
@@ -97,23 +117,53 @@ pub fn show(ui: &mut Ui, session: &mut Session) {
         }
     }
 
+    // Čísla nad grafy patří místu pod myší. Když tam myš není, platí místo, kde je auto.
+    let hover =
+        response.hover_pos().filter(|_| !scrubbing).map(|pointer| place_at(&view.range, pointer.x).round() as usize);
     let mut top = response.rect.top();
     let mut plot = |height: f32| {
         let rect = Rect::from_x_y_ranges(plot_x.clone(), top + TITLE_HEIGHT..=top + height * unit - 8.0);
         top += height * unit;
-        Plot { painter: &painter, rect, range: view.range.clone(), cursor: view.cursor, p }
+        Plot { painter: &painter, rect, range: view.range.clone(), position: view.position, hover, p }
     };
-    loss_chart(&plot(LOSS_HEIGHT), comparison);
-    for chart in CHARTS {
+    loss_chart(&plot(LOSS_HEIGHT), comparison, view.level_at());
+    for chart in charts {
         value_chart(&plot(chart.height), chart, comparison);
     }
+    corner_names(&painter, &response.rect, &plot_x, comparison, &view.range, p);
     distance_axis(&painter, &response.rect, &plot_x, comparison, &view.range, p);
+}
+
+/// Jména zatáček pod grafy, u nejpomalejšího místa. Co by se překrývalo, vynechá, přednost má větší ztráta.
+fn corner_names(
+    painter: &Painter,
+    area: &Rect,
+    plot_x: &RangeInclusive<f32>,
+    comparison: &Comparison,
+    range: &RangeInclusive<usize>,
+    p: &Palette,
+) {
+    let mut order: Vec<_> = comparison.corners.iter().filter(|c| range.contains(&c.corner.apex)).collect();
+    order.sort_by(|a, b| b.loss.abs().total_cmp(&a.loss.abs()));
+    let mut taken: Vec<Rect> = Vec::new();
+    for result in order {
+        let x = remap(result.corner.apex as f32, *range.start() as f32..=*range.end() as f32, plot_x.clone());
+        let color = if result.loss > 0.05 { p.loss } else { p.muted };
+        let name = painter.layout_no_wrap(result.corner.name.clone(), semibold(12.5), color);
+        let half = name.size().x / 2.0;
+        let x = x.clamp(plot_x.start() + half, (plot_x.end() - half).max(plot_x.start() + half));
+        let rect = Rect::from_center_size(pos2(x, area.bottom() - 25.0), name.size());
+        if taken.iter().any(|t| t.intersects(rect.expand2(vec2(6.0, 0.0)))) {
+            continue;
+        }
+        painter.galley(rect.min, name, color);
+        taken.push(rect);
+    }
 }
 
 fn position_text(comparison: &Comparison, cursor: usize, with_corner: bool) -> String {
     let metres = comparison.reference_trace.metres(cursor);
-    let corner = comparison.corners.iter().find(|c| (c.corner.start..=c.corner.end).contains(&cursor));
-    match corner {
+    match comparison.corner_at(cursor) {
         Some(c) if with_corner => format!("{metres:.0} m, {}", c.corner.name),
         _ => format!("{metres:.0} m"),
     }
@@ -132,37 +182,55 @@ struct Plot<'a> {
     painter: &'a Painter,
     rect: Rect,
     range: RangeInclusive<usize>,
-    cursor: usize,
+    /// Kde je moje auto.
+    position: f32,
+    hover: Option<usize>,
     p: &'static Palette,
 }
 
 impl Plot<'_> {
-    fn x(&self, index: usize) -> f32 {
+    fn x(&self, at: f32) -> f32 {
         let range = *self.range.start() as f32..=*self.range.end() as f32;
-        remap(index as f32, range, self.rect.x_range())
+        remap(at, range, self.rect.x_range())
     }
 
     fn points(&self, values: &[f32], scale: f32, axis: &RangeInclusive<f32>) -> Vec<Pos2> {
         self.range
             .clone()
-            .map(|i| pos2(self.x(i), remap(values[i] * scale, axis.clone(), self.rect.bottom()..=self.rect.top())))
+            .map(|i| {
+                pos2(self.x(i as f32), remap(values[i] * scale, axis.clone(), self.rect.bottom()..=self.rect.top()))
+            })
             .collect()
     }
 
     fn grid(&self, axis: &RangeInclusive<f32>, ticks: &[f32], decimals: usize) {
+        let mut last = f32::INFINITY;
         for &tick in ticks {
             let y = remap(tick, axis.clone(), self.rect.bottom()..=self.rect.top());
             self.painter.hline(self.rect.x_range(), y, Stroke::new(1.0, self.p.line));
+            // V nízkém grafu by se čísla překrývala, zůstane jich jen tolik, kolik se vejde.
+            if last - y < 15.0 {
+                continue;
+            }
+            last = y;
             let text = format!("{tick:.decimals$}").replace('-', "\u{2212}");
             let place = pos2(self.rect.left() - 6.0, y);
             self.painter.text(place, Align2::RIGHT_CENTER, text, body(12.0), self.p.muted);
         }
     }
 
+    /// Místo, ke kterému patří čísla nad grafem.
+    fn cursor(&self) -> usize {
+        self.hover.unwrap_or(self.position.round() as usize).min(SEGMENTS)
+    }
+
     fn cursor_line(&self) {
-        if self.range.contains(&self.cursor) {
-            let y = self.rect.top() - 2.0..=self.rect.bottom() + 8.0;
-            self.painter.vline(self.x(self.cursor), y, Stroke::new(1.0, self.p.ink));
+        let y = self.rect.top() - 2.0..=self.rect.bottom() + 8.0;
+        if let Some(hover) = self.hover {
+            self.painter.vline(self.x(hover as f32), y.clone(), Stroke::new(1.0, self.p.edge));
+        }
+        if (*self.range.start() as f32..=*self.range.end() as f32).contains(&self.position) {
+            self.painter.vline(self.x(self.position), y, Stroke::new(2.0, self.p.ink));
         }
     }
 
@@ -198,28 +266,28 @@ impl Plot<'_> {
     }
 }
 
-fn loss_chart(plot: &Plot, comparison: &Comparison) {
+/// Ztráta se počítá od místa `level`, kde obě auta vyjela zároveň.
+fn loss_chart(plot: &Plot, comparison: &Comparison, level: usize) {
     let p = plot.p;
-    let (low, high) = bounds(&comparison.loss[plot.range.clone()], 1.0);
-    let step = [0.1, 0.2, 0.5, 1.0, 2.0, 5.0].into_iter().find(|s| (high - low) / s <= 3.0).unwrap_or(10.0);
-    let bottom = (low / step).floor() * step;
-    let axis = bottom..=((high / step).ceil() * step).max(bottom + step);
+    let loss: Vec<f32> = comparison.loss.iter().map(|loss| loss - comparison.loss[level]).collect();
+    let (low, high) = bounds(&loss[plot.range.clone()], 1.0);
+    let (low, high) = (low.min(0.0), high.max(0.0));
+    let most = (plot.rect.height() / 22.0).clamp(1.0, 4.0);
+    let step = [0.1, 0.2, 0.5, 1.0, 2.0, 5.0].into_iter().find(|s| (high - low) / s <= most).unwrap_or(10.0);
+    // Setiny pod nulou nestojí za celý prázdný dílek osy.
+    let slack = step * 0.12;
+    let bottom = ((low + slack) / step).floor() * step;
+    let axis = bottom - slack..=(((high - slack) / step).ceil() * step).max(bottom + step) + slack;
     plot.grid(&axis, &ticks(&axis, step), 1);
-    let line = plot.points(&comparison.loss, 1.0, &axis);
+    let line = plot.points(&loss, 1.0, &axis);
     // Barva ukazuje, co se změnilo od začátku zobrazeného úseku.
     let start = line[0].y;
     let base: Vec<Pos2> = line.iter().map(|point| pos2(point.x, start)).collect();
     plot.fill_between(&line, &base, |below| if below < 0.0 { p.loss } else { p.gain }.gamma_multiply(0.22));
     plot.painter.add(Shape::line(line, Stroke::new(2.0, p.ink)));
     plot.cursor_line();
-    let loss = comparison.loss[plot.cursor];
-    let color = if loss > 0.0005 {
-        p.loss
-    } else if loss < -0.0005 {
-        p.gain
-    } else {
-        p.muted
-    };
+    let loss = loss[plot.cursor()];
+    let color = p.of_loss(loss, 0.0005);
     plot.title("Time lost", &[(signed_seconds(loss, 3), color)], "s");
 }
 
@@ -228,8 +296,9 @@ fn value_chart(plot: &Plot, chart: &Chart, comparison: &Comparison) {
     let mine = (chart.column)(&comparison.mine_trace);
     let reference = (chart.column)(&comparison.reference_trace);
     let (axis, step) = match chart.axis {
-        Axis::Percent => (-3.0..=103.0, 50.0),
+        Axis::Percent => (-3.0..=103.0, if plot.rect.height() > 45.0 { 50.0 } else { 100.0 }),
         Axis::Fit(step) => {
+            let step = if plot.rect.height() > 100.0 { step } else { step * 2.0 };
             let (a, b) =
                 (bounds(&mine[plot.range.clone()], chart.scale), bounds(&reference[plot.range.clone()], chart.scale));
             let (low, high) = (a.0.min(b.0), a.1.max(b.1));
@@ -255,7 +324,7 @@ fn value_chart(plot: &Plot, chart: &Chart, comparison: &Comparison) {
     plot.painter.add(Shape::line(mine_line, Stroke::new(2.0, p.mine)));
     plot.cursor_line();
     let text = |values: &[f32]| {
-        let value = (values[plot.cursor] * chart.scale).round() as i32;
+        let value = (values[plot.cursor()] * chart.scale).round() as i32;
         value.to_string().replace('-', "\u{2212}")
     };
     plot.title(chart.name, &[(text(mine), p.mine), (text(reference), p.reference)], chart.unit);

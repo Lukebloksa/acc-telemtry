@@ -2,6 +2,7 @@
 
 pub mod app;
 mod format;
+pub mod scene;
 mod session;
 mod theme;
 mod view;

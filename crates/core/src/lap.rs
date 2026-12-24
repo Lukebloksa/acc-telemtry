@@ -59,6 +59,8 @@ pub mod channel {
     pub const TIME_MS: &str = "timeMs";
     pub const POSITION: &str = "position";
     pub const X: &str = "x";
+    /// Výška. Kola nahraná před verzí 0.2 ji nemají.
+    pub const Y: &str = "y";
     pub const Z: &str = "z";
     pub const SPEED: &str = "speedKmh";
     pub const GAS: &str = "gas";
@@ -73,6 +75,7 @@ pub(crate) const CHANNELS: &[(&str, Getter)] = &[
     (channel::TIME_MS, |s| s.lap_time_ms as f32),
     (channel::POSITION, |s| s.position),
     (channel::X, |s| s.x),
+    (channel::Y, |s| s.y),
     (channel::Z, |s| s.z),
     (channel::SPEED, |s| s.speed_kmh),
     (channel::GAS, |s| s.gas),

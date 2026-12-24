@@ -1,0 +1,627 @@
+// Všechno se počítá v lineárním světle a převádí na barvy obrazovky až na konci každého shaderu.
+// Hloubka je obrácená: 1 je u kamery, 0 v nekonečnu.
+
+struct Car {
+    position: vec4f, // w: průhlednost
+    forward: vec4f,  // w: brzda
+};
+
+struct Globals {
+    view_projection: mat4x4f,
+    from_screen: mat4x4f,
+    light: array<mat4x4f, 2>,
+    eye: vec4f,      // w: čas pro pohyb šipek
+    size: vec4f,     // šířka a výška obrázku, síla barev ztráty, délka trati v metrech
+    ribbon: vec4f,   // místa obou aut na trati, počet bodů trati, viditelnost stop
+    cars: array<Car, 2>,
+    mine: vec4f,
+    reference: vec4f,
+    loss: vec4f,
+    gain: vec4f,
+};
+
+@group(0) @binding(0) var<uniform> g: Globals;
+@group(0) @binding(1) var shadow_map: texture_depth_2d_array;
+@group(0) @binding(2) var shadow_sampler: sampler_comparison;
+@group(0) @binding(3) var digits: texture_2d<f32>;
+@group(0) @binding(4) var smooth_sampler: sampler;
+
+const SUN = vec3f(0.5145, 0.6002, 0.6124);
+const SUN_COLOR = vec3f(3.3, 3.0, 2.55);
+
+// ---------- společné ----------
+
+fn hash(p: vec2f) -> f32 {
+    var q = fract(vec3f(p.xyx) * 0.1031);
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+
+fn noise(p: vec2f) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash(i), hash(i + vec2f(1.0, 0.0)), u.x), mix(hash(i + vec2f(0.0, 1.0)), hash(i + vec2f(1.0, 1.0)), u.x), u.y);
+}
+
+fn fractal(p: vec2f) -> f32 {
+    return noise(p) * 0.53 + noise(p * 2.03 + 7.1) * 0.27 + noise(p * 4.1 - 3.7) * 0.13 + noise(p * 8.3 + 1.9) * 0.07;
+}
+
+fn sky_color(direction: vec3f, clouds: bool) -> vec3f {
+    let up = max(direction.y, 0.0);
+    var color = mix(vec3f(0.62, 0.74, 0.88), vec3f(0.12, 0.27, 0.58), pow(up, 0.55));
+    let sun = max(dot(direction, SUN), 0.0);
+    color += vec3f(1.0, 0.8, 0.55) * (pow(sun, 8.0) * 0.18 + pow(sun, 400.0) * 3.0);
+    // Pod obzorem je za koncem krajiny ještě opar nad loukami.
+    color = mix(color, vec3f(0.21, 0.29, 0.14), smoothstep(0.0, 0.30, -direction.y));
+    if (clouds && direction.y > 0.015) {
+        let p = direction.xz / (direction.y + 0.12) * 1.5;
+        let cover = smoothstep(0.50, 0.78, fractal(p + 3.0));
+        let shade = smoothstep(0.45, 0.9, fractal(p + 3.0 + SUN.xz * 0.22));
+        let cloud = mix(vec3f(1.25, 1.2, 1.12), vec3f(0.62, 0.68, 0.76), shade);
+        color = mix(color, cloud, cover * 0.85 * smoothstep(0.015, 0.16, direction.y));
+    }
+    return color;
+}
+
+fn fog(color: vec3f, world: vec3f) -> vec3f {
+    let way = world - g.eye.xyz;
+    let distance = length(way);
+    let amount = 1.0 - exp(-pow(distance / 2600.0, 1.25));
+    // Z výšky je vzduch řidší, jinak by při pohledu na celou trať nebylo nic vidět.
+    let thin = 1.0 / (1.0 + max(g.eye.y - world.y - 60.0, 0.0) * 0.006);
+    let level = normalize(vec3f(way.x, max(way.y, 0.0) + distance * 0.02, way.z));
+    return mix(color, sky_color(level, false), clamp(amount * thin, 0.0, 1.0));
+}
+
+fn to_screen(color: vec3f) -> vec3f {
+    let x = color * 0.82;
+    let mapped = (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14);
+    return pow(clamp(mapped, vec3f(0.0), vec3f(1.0)), vec3f(1.0 / 2.2));
+}
+
+fn shadow_layer(world: vec3f, layer: i32) -> vec4f {
+    let p = g.light[layer] * vec4f(world, 1.0);
+    return vec4f(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5, p.z, max(abs(p.x), abs(p.y)));
+}
+
+fn sample_shadow(at: vec3f, layer: i32, spread: f32) -> f32 {
+    var lit = 0.0;
+    let texel = spread / 2048.0;
+    for (var i = -1; i <= 1; i++) {
+        for (var j = -1; j <= 1; j++) {
+            lit += textureSampleCompareLevel(shadow_map, shadow_sampler, at.xy + vec2f(f32(i), f32(j)) * texel, layer, at.z);
+        }
+    }
+    return lit / 9.0;
+}
+
+fn sunlight(world: vec3f, normal: vec3f) -> f32 {
+    let near = shadow_layer(world + normal * 0.03, 0);
+    if (near.w < 0.96) {
+        return sample_shadow(near.xyz + vec3f(0.0, 0.0, -0.0006), 0, 1.1);
+    }
+    let far = shadow_layer(world + normal * 0.25, 1);
+    if (far.w < 0.98) {
+        return mix(sample_shadow(far.xyz + vec3f(0.0, 0.0, -0.0012), 1, 1.0), 1.0, smoothstep(0.85, 0.98, far.w));
+    }
+    return 1.0;
+}
+
+// Světlo z oblohy a odražené od země.
+fn ambient(normal: vec3f) -> vec3f {
+    return mix(vec3f(0.17, 0.18, 0.13), vec3f(0.46, 0.56, 0.74), normal.y * 0.5 + 0.5);
+}
+
+// Měkký stín přímo pod autem.
+fn under_cars(world: vec3f) -> f32 {
+    var light = 1.0;
+    for (var i = 0; i < 2; i++) {
+        let car = g.cars[i];
+        let way = world - car.position.xyz;
+        let forward = normalize(car.forward.xz);
+        let p = vec2f(dot(way.xz, forward), dot(way.xz, vec2f(forward.y, -forward.x)));
+        let d = abs(p) - vec2f(1.95, 0.72);
+        let outside = length(max(d, vec2f(0.0))) + min(max(d.x, d.y), 0.0);
+        light *= 1.0 - 0.82 * car.position.w * (1.0 - smoothstep(-0.25, 0.55, outside)) * step(abs(way.y), 2.0);
+    }
+    return light;
+}
+
+// ---------- obloha ----------
+
+struct SkyOut {
+    @builtin(position) position: vec4f,
+    @location(0) at: vec2f,
+};
+
+@vertex
+fn sky_vertex(@builtin(vertex_index) i: u32) -> SkyOut {
+    let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0;
+    return SkyOut(vec4f(p, 0.0, 1.0), p);
+}
+
+@fragment
+fn sky_fragment(in: SkyOut) -> @location(0) vec4f {
+    let far = g.from_screen * vec4f(in.at, 0.001, 1.0);
+    let direction = normalize(far.xyz / far.w - g.eye.xyz);
+    return vec4f(to_screen(sky_color(direction, true)), 1.0);
+}
+
+// ---------- krajina, silnice a předměty ----------
+
+struct LandIn {
+    @location(0) position: vec3f,
+    @location(1) normal: vec3f,
+    @location(2) road: vec4f,
+    @location(3) surface: f32,
+    @location(4) beside: vec2f, // šířka únikové zóny vlevo a vpravo
+};
+
+struct LandOut {
+    @builtin(position) clip: vec4f,
+    @location(0) world: vec3f,
+    @location(1) normal: vec3f,
+    @location(2) road: vec4f,
+    @location(3) surface: f32,
+    @location(4) beside: vec2f,
+};
+
+@vertex
+fn land_vertex(in: LandIn) -> LandOut {
+    return LandOut(g.view_projection * vec4f(in.position, 1.0), in.position, in.normal, in.road, in.surface, in.beside);
+}
+
+fn line_mask(x: f32, center: f32, half: f32, soft: f32) -> f32 {
+    return 1.0 - smoothstep(half - soft, half + soft, abs(x - center));
+}
+
+fn grass(world: vec3f, distance: f32) -> vec3f {
+    let broad = fractal(world.xz * 0.012);
+    let patches = noise(world.xz * 0.11);
+    let detail = 1.0 - smoothstep(10.0, 90.0, distance);
+    let blades = mix(0.5, noise(world.xz * 5.0) * 0.6 + noise(world.xz * vec2f(17.0, 13.0)) * 0.4, detail);
+    var color = mix(vec3f(0.040, 0.082, 0.021), vec3f(0.080, 0.112, 0.033), broad);
+    color = mix(color, vec3f(0.112, 0.118, 0.050), smoothstep(0.55, 0.95, patches) * 0.45);
+    return color * (0.72 + 0.56 * blades);
+}
+
+@fragment
+fn land_fragment(in: LandOut) -> @location(0) vec4f {
+    let distance = length(in.world - g.eye.xyz);
+    var normal = normalize(in.normal);
+    let across = in.road.x;
+    let along = in.road.y;
+    let pixel = max(fwidth(across), 0.004);
+    let pixel_along = max(fwidth(along), 0.004);
+    let fine = 1.0 - smoothstep(6.0, 45.0, distance);
+    var color: vec3f;
+    var gloss = 0.0;
+
+    if (in.surface < 0.5) {
+        color = grass(in.world, distance);
+        // Pod stromy a dál od trati je země tmavší.
+    } else if (in.surface < 2.5) {
+        let grain = mix(0.5, hash(floor(in.world.xz * 45.0)), fine * 0.55);
+        let wear = fractal(in.world.xz * 0.07);
+        let asphalt = vec3f(0.098, 0.101, 0.108) * (0.78 + 0.30 * wear + 0.22 * (grain - 0.5));
+        color = asphalt;
+        let side = abs(across);
+        // Najetá guma v ideální stopě.
+        let rubber = exp(-pow((across - in.road.z) / 1.7, 2.0));
+        color *= 1.0 - 0.36 * rubber;
+        // Podélný spoj asfaltu.
+        color *= 1.0 - 0.22 * line_mask(across, 0.3, 0.03, pixel) * fine;
+        gloss = 0.35 + 0.3 * rubber;
+
+        let kerb_zone = smoothstep(6.5 - pixel, 6.5 + pixel, side);
+        let run_off = smoothstep(7.8 - pixel, 7.8 + pixel, side);
+        // Bílá čára na kraji asfaltu.
+        let white = line_mask(side, 6.33, 0.09, pixel);
+        color = mix(color, vec3f(0.62, 0.62, 0.60) * (0.8 + 0.2 * wear), white * 0.92);
+        // Obrubník: červená a bílá po metru a půl.
+        let stripes = abs(fract(along / 3.0) - 0.5) * 2.0;
+        let stripe = smoothstep(0.5 - pixel_along * 0.7, 0.5 + pixel_along * 0.7, stripes);
+        let blur = smoothstep(0.7, 2.2, pixel_along);
+        let kerb = mix(vec3f(0.42, 0.035, 0.03), vec3f(0.66, 0.65, 0.62), mix(stripe, 0.5, blur)) * (0.82 + 0.25 * wear);
+        let field = grass(in.world, distance);
+        let paved = vec3f(0.150, 0.152, 0.156) * (0.80 + 0.35 * wear + 0.15 * (grain - 0.5));
+        // Vedle únikové zóny je hned za čárou asfalt, jinak tráva.
+        let beside = select(in.beside.y, in.beside.x, across > 0.0);
+        let border = mix(field, paved, step(1.0, beside));
+        color = mix(color, mix(border, kerb, smoothstep(0.35, 0.65, in.road.w)), kerb_zone);
+        gloss *= 1.0 - kerb_zone;
+        let paving = smoothstep(1.45, 1.55, in.surface);
+        color = mix(color, mix(field, paved, paving), run_off);
+        // Startovní čára.
+        let start = min(along, g.size.w - along);
+        if (start < 1.2 && side < 6.2) {
+            let squares = (floor(across / 0.6) + floor((along + 60.0) / 0.6)) % 2.0;
+            color = mix(vec3f(0.03), vec3f(0.7), abs(squares)) * (0.8 + 0.2 * wear);
+        }
+    } else if (in.surface < 3.5) {
+        // Svodidla: dvě vlny plechu, mezi nimi stín.
+        let up = in.road.x;
+        let wave = sin((up - 0.32) / 0.70 * 12.566);
+        normal = normalize(normal + vec3f(0.0, wave * 0.75, 0.0));
+        color = vec3f(0.40, 0.42, 0.44) * (0.75 + 0.35 * noise(vec2f(along * 0.6, up * 3.0)));
+        gloss = 0.5;
+    } else if (in.surface < 4.5) {
+        color = vec3f(0.20, 0.21, 0.22);
+    } else if (in.surface < 5.5) {
+        // Pruhy na ceduli vzdálenosti.
+        color = vec3f(0.80);
+        if (abs(in.road.x) < 0.55) {
+            let up = in.road.y - 0.80;
+            let bar = up / 0.44 + in.road.x * 0.5;
+            let stripe = step(0.28, fract(bar)) * step(fract(bar), 0.72) * step(floor(bar), in.road.z - 0.5) * step(0.0, bar);
+            color = mix(color, vec3f(0.55, 0.03, 0.03), stripe);
+        }
+    } else {
+        // Startovní brána: tmavý panel se šachovnicí na krajích.
+        color = vec3f(0.028, 0.031, 0.036);
+        let x = abs(in.road.x);
+        if (x < 9.0 && x > 6.6) {
+            color = mix(vec3f(0.03), vec3f(0.75), abs((floor(x / 0.375) + floor(in.road.y / 0.375)) % 2.0));
+        }
+    }
+
+    let way = normalize(g.eye.xyz - in.world);
+    if (in.surface > 2.5 && in.surface < 3.5 && dot(normal, way) < 0.0) {
+        normal = -normal;
+    }
+    let lit = sunlight(in.world, normal) * max(dot(normal, SUN), 0.0);
+    let contact = under_cars(in.world);
+    var result = color * (SUN_COLOR * lit * mix(contact, 1.0, 0.5) + ambient(normal) * contact);
+    if (gloss > 0.0) {
+        let middle = normalize(way + SUN);
+        let shine = pow(max(dot(normal, middle), 0.0), 60.0) * 0.5;
+        let grazing = pow(1.0 - max(dot(normal, way), 0.0), 5.0);
+        result += (SUN_COLOR * shine * lit * 0.10 + sky_color(reflect(-way, normal), false) * grazing * 0.10) * gloss * contact;
+    }
+    let haze = select(0.0, clamp(-along, 0.0, 1.0), in.surface < 0.5);
+    return vec4f(to_screen(mix(fog(result, in.world), sky_color(-way, false), haze)), 1.0);
+}
+
+// ---------- stromy ----------
+
+struct TreeIn {
+    @location(0) position: vec3f,
+    @location(1) normal: vec3f,
+    @location(2) light: f32,
+    @location(3) trunk: f32,
+    @location(4) place: vec3f,
+    @location(5) height: f32,
+    @location(6) turn: f32,
+    @location(7) tint: f32,
+    @location(8) kind: f32,
+};
+
+struct TreeOut {
+    @builtin(position) clip: vec4f,
+    @location(0) world: vec3f,
+    @location(1) normal: vec3f,
+    @location(2) color: vec3f,
+};
+
+fn turned(p: vec3f, angle: f32) -> vec3f {
+    let c = cos(angle);
+    let s = sin(angle);
+    return vec3f(p.x * c + p.z * s, p.y, p.z * c - p.x * s);
+}
+
+@vertex
+fn tree_vertex(in: TreeIn) -> TreeOut {
+    let world = in.place + turned(in.position, in.turn) * in.height;
+    let fir = mix(vec3f(0.020, 0.052, 0.024), vec3f(0.040, 0.078, 0.028), in.tint);
+    let leaf = mix(vec3f(0.026, 0.070, 0.018), vec3f(0.052, 0.094, 0.024), in.tint);
+    let color = mix(mix(fir, leaf, in.kind), vec3f(0.070, 0.055, 0.042), in.trunk) * in.light;
+    return TreeOut(g.view_projection * vec4f(world, 1.0), world, turned(in.normal, in.turn), color);
+}
+
+@fragment
+fn tree_fragment(in: TreeOut) -> @location(0) vec4f {
+    let normal = normalize(in.normal);
+    let way = normalize(g.eye.xyz - in.world);
+    let leaves = 0.70 + 0.6 * noise(in.world.xz * 2.3 + in.world.y * 1.9);
+    let sun = max(dot(normal, SUN) * 0.75 + 0.25, 0.0) * sunlight(in.world, normal);
+    // Slunce prosvítá okraji korun.
+    let through = pow(max(dot(-way, SUN), 0.0), 3.0) * 0.5;
+    let color = in.color * leaves * (SUN_COLOR * (sun + through) + ambient(normal) * 0.9);
+    return vec4f(to_screen(fog(color, in.world)), 1.0);
+}
+
+// ---------- auto ----------
+
+struct CarIn {
+    @location(0) position: vec4f, // i16 -1..1
+    @location(1) normal: vec4f,   // xyz normála, w materiál / 255
+    @location(2) row0: vec4f,
+    @location(3) row1: vec4f,
+    @location(4) row2: vec4f,
+    @location(5) color: vec4f,    // w: průhlednost
+    @location(6) extra: vec4f,    // brzda, číslo kola, 1 u kol auta, natočení kola
+};
+
+struct CarOut {
+    @invariant @builtin(position) clip: vec4f,
+    @location(0) world: vec3f,
+    @location(1) normal: vec3f,
+    @location(2) local: vec3f,
+    @location(3) @interpolate(flat) material: u32,
+    @location(4) @interpolate(flat) color: vec4f,
+    @location(5) @interpolate(flat) extra: vec4f,
+    @location(6) up: vec3f,
+};
+
+@vertex
+fn car_vertex(in: CarIn, @location(7) material: u32) -> CarOut {
+    let local = in.position.xyz * (32767.0 / 8000.0);
+    let world = vec3f(dot(in.row0, vec4f(local, 1.0)), dot(in.row1, vec4f(local, 1.0)), dot(in.row2, vec4f(local, 1.0)));
+    let normal = vec3f(dot(in.row0.xyz, in.normal.xyz), dot(in.row1.xyz, in.normal.xyz), dot(in.row2.xyz, in.normal.xyz));
+    let up = vec3f(in.row0.z, in.row1.z, in.row2.z);
+    return CarOut(g.view_projection * vec4f(world, 1.0), world, normal, local, material >> 24u, in.color, in.extra, up);
+}
+
+fn corner_distance(p: vec2f, half: vec2f, round: f32) -> f32 {
+    let d = abs(p) - half + round;
+    return length(max(d, vec2f(0.0))) + min(max(d.x, d.y), 0.0) - round;
+}
+
+fn digit_mask(at: vec2f, digit: u32) -> f32 {
+    // `at` je od 0 do 1 v poli číslice, y dolů.
+    if (any(at < vec2f(0.0)) || any(at > vec2f(1.0))) {
+        return 0.0;
+    }
+    let y = clamp(at.y, 0.01, 0.99);
+    let d = textureSampleLevel(digits, smooth_sampler, vec2f(at.x, (y + f32(digit)) / 10.0), 0.0).r;
+    return smoothstep(0.44, 0.56, d);
+}
+
+fn number_mask(p: vec2f, height: f32, number: u32) -> f32 {
+    let wide = height * 0.62;
+    if (number > 99u) {
+        let a = digit_mask(vec2f(p.x / wide + 1.5, 0.5 - p.y / height), (number / 100u) % 10u);
+        let b = digit_mask(vec2f(p.x / wide + 0.5, 0.5 - p.y / height), (number / 10u) % 10u);
+        let c = digit_mask(vec2f(p.x / wide - 0.5, 0.5 - p.y / height), number % 10u);
+        return max(a, max(b, c));
+    }
+    if (number > 9u) {
+        let a = digit_mask(vec2f(p.x / wide + 1.0, 0.5 - p.y / height), number / 10u);
+        let b = digit_mask(vec2f(p.x / wide, 0.5 - p.y / height), number % 10u);
+        return max(a, b);
+    }
+    return digit_mask(vec2f(p.x / wide + 0.5, 0.5 - p.y / height), number);
+}
+
+fn seam(d: f32, pixel: f32) -> f32 {
+    return 1.0 - smoothstep(0.0025, 0.0025 + pixel * 1.2, abs(d));
+}
+
+// Lak s pruhem, startovním číslem a spárami dveří a kapoty.
+fn paint(in: CarOut) -> vec3f {
+    let p = in.local;
+    let side = abs(p.y);
+    let pixel = max(length(fwidth(p)), 0.001);
+    let base = in.color.rgb;
+    var color = base;
+    // Spodek boku je tmavý, hranu dělá šikmá čára.
+    let wedge = p.z - (0.40 + 0.085 * (p.x - 0.2));
+    // Před předním kolem už by se čára pletla se světlometem.
+    let flank = smoothstep(0.80, 0.84, side) * step(p.x, 2.65);
+    let dark = (1.0 - smoothstep(-pixel, pixel, wedge)) * flank;
+    color = mix(color, vec3f(0.012, 0.013, 0.016), dark);
+    let trim = (1.0 - smoothstep(0.012, 0.012 + pixel, abs(wedge - 0.018))) * flank;
+    color = mix(color, vec3f(0.80), trim);
+    // Dva bílé pruhy přes kapotu, střechu a záď.
+    let stripe = (1.0 - smoothstep(0.045, 0.045 + pixel, abs(side - 0.085))) * step(0.62, p.z);
+    color = mix(color, vec3f(0.80), stripe);
+
+    let door = max(max(max(p.x - 1.76 + 0.08 * (p.z - 0.5), 0.50 - 0.16 * (p.z - 0.5) - p.x), 0.22 - p.z), p.z - 0.925);
+    let lid = max(side - 0.70 + 0.10 * smoothstep(2.4, 3.4, p.x), max(p.x - 3.24 + 0.22 * side * side, 1.70 - 0.18 * side * side - p.x));
+    var gap = seam(door, pixel) * step(0.7, side);
+    gap = max(gap, seam(lid, pixel) * step(0.6, p.z) * step(1.5, p.x));
+    color = mix(color, vec3f(0.004), gap * 0.9);
+
+    // Číslo je číslo kola. Na každém boku se čte zleva doprava.
+    if (side > 0.80) {
+        let at = vec2f((1.13 - p.x) * sign(p.y), p.z - 0.655);
+        let plate = corner_distance(at, vec2f(0.27, 0.175), 0.03);
+        color = mix(color, vec3f(0.82), 1.0 - smoothstep(0.0, pixel, plate));
+        color = mix(color, vec3f(0.01), number_mask(at, 0.29, u32(in.extra.y + 0.5)));
+    }
+    return color;
+}
+
+struct Look {
+    color: vec3f,
+    rough: f32,
+    mirror: f32, // odraz při kolmém pohledu
+    metal: f32,
+    glow: vec3f,
+};
+
+// Okolí odražené v laku: obloha, pás lesa a silnice.
+fn surroundings(direction: vec3f, rough: f32) -> vec3f {
+    let soft = 0.02 + rough * 0.5;
+    let ground = vec3f(0.10, 0.105, 0.10);
+    let forest = vec3f(0.030, 0.048, 0.028);
+    let ridge = 0.10 + 0.05 * sin(atan2(direction.z, direction.x) * 9.0) * (1.0 - rough);
+    var color = mix(forest, sky_color(normalize(vec3f(direction.x, max(direction.y, 0.02), direction.z)), false), smoothstep(ridge - soft, ridge + soft, direction.y));
+    color = mix(ground, color, smoothstep(-0.03 - soft, 0.0 + soft, direction.y));
+    return color;
+}
+
+fn car_look(in: CarOut) -> Look {
+    let p = in.local;
+    let brake = in.extra.x;
+    switch in.material {
+        case 0u: { return Look(paint(in), 0.10, 0.05, 0.0, vec3f(0.0)); }
+        case 1u: {
+            // Karbon, vazba je vidět jen zblízka.
+            let near = 1.0 - smoothstep(2.0, 8.0, length(in.world - g.eye.xyz));
+            let weave = step(0.5, fract((floor(p.x * 90.0) + floor((p.y + p.z) * 90.0)) * 0.5));
+            return Look(vec3f(0.020, 0.021, 0.024) * (1.0 + near * 0.8 * (weave - 0.5)), 0.28, 0.045, 0.0, vec3f(0.0));
+        }
+        case 2u: { return Look(vec3f(0.006, 0.008, 0.010), 0.03, 0.075, 0.0, vec3f(0.0)); }
+        case 3u: { return Look(vec3f(0.006), 0.9, 0.01, 0.0, vec3f(0.0)); }
+        case 4u: {
+            // Světlomet: tmavé sklo a úzký svítící proužek nahoře.
+            let side = abs(p.y);
+            let upper = 0.617 + 0.30 * (side - 0.60) - 0.10 * smoothstep(0.85, 0.97, side);
+            let strip = 1.0 - smoothstep(0.006, 0.010, abs(p.z - upper));
+            let lamp = 1.0 - smoothstep(0.024, 0.030, length(vec2f(side - 0.78, (p.z - 0.640) * 1.3)));
+            let lamp2 = 1.0 - smoothstep(0.024, 0.030, length(vec2f(side - 0.87, (p.z - 0.668) * 1.3)));
+            return Look(vec3f(0.012), 0.04, 0.08, 0.0, vec3f(0.95, 1.0, 1.1) * (strip * 2.6 + (lamp + lamp2) * 1.7));
+        }
+        case 5u: {
+            // Koncové světlo svítí pořád slabě a při brzdění naplno.
+            let core = 1.0 - smoothstep(0.010, 0.026, abs(p.z - 0.748));
+            return Look(vec3f(0.10, 0.004, 0.004), 0.08, 0.06, 0.0, vec3f(1.0, 0.03, 0.015) * (0.10 + core * 0.5 + brake * (1.2 + core * 4.5)));
+        }
+        case 6u: {
+            let r = length(p.xz);
+            let side_text = smoothstep(0.268, 0.272, r) * (1.0 - smoothstep(0.292, 0.296, r)) * step(0.10, abs(p.y));
+            let angle = atan2(p.z, p.x);
+            let dash = step(0.35, abs(fract(angle / 3.14159) - 0.5)) * step(0.3, fract(angle * 6.0));
+            return Look(mix(vec3f(0.012), vec3f(0.45), side_text * dash), 0.75, 0.03, 0.0, vec3f(0.0));
+        }
+        case 7u: { return Look(vec3f(0.085, 0.088, 0.095), 0.28, 0.0, 0.85, vec3f(0.0)); }
+        case 8u: { return Look(vec3f(0.18, 0.17, 0.16), 0.40, 0.0, 0.7, vec3f(1.0, 0.16, 0.02) * brake * brake * 0.35); }
+        default: { return Look(vec3f(0.62, 0.63, 0.65), 0.18, 0.0, 1.0, vec3f(0.0)); }
+    }
+}
+
+@fragment
+fn car_fragment(in: CarOut) -> @location(0) vec4f {
+    let look = car_look(in);
+    let way = normalize(g.eye.xyz - in.world);
+    var normal = normalize(in.normal);
+    let facing = max(dot(normal, way), 0.001);
+    let sun_facing = max(dot(normal, SUN), 0.0);
+    let shadow = sunlight(in.world, normal);
+    let lit = sun_facing * shadow;
+
+    // Spodek a podběhy dostanou méně světla z oblohy.
+    let height = select(smoothstep(0.02, 0.55, in.local.z), 0.75, in.extra.z > 0.5);
+    let open = mix(0.35, 1.0, height);
+
+    let base_mirror = mix(vec3f(look.mirror), look.color, look.metal);
+    let fresnel = base_mirror + (max(vec3f(1.0 - look.rough), base_mirror) - base_mirror) * pow(1.0 - facing, 5.0);
+    let middle = normalize(way + SUN);
+    let a = max(look.rough * look.rough, 0.004);
+    let nh = max(dot(normal, middle), 0.0);
+    let spread = nh * nh * (a * a - 1.0) + 1.0;
+    let highlight = min(a * a / (3.14159 * spread * spread), 60.0) * 0.25;
+
+    let matte = look.color * (1.0 - look.metal) * (SUN_COLOR * lit + ambient(normal) * open);
+    let mirrored = surroundings(reflect(-way, normal), look.rough) * fresnel * open;
+    let color = matte + mirrored + SUN_COLOR * highlight * fresnel * lit + look.glow;
+    return vec4f(to_screen(fog(color, in.world)), in.color.a);
+}
+
+// Jen hloubka průhledného auta, ať skrz něj nejsou vidět jeho vlastní vnitřky.
+@fragment
+fn car_depth_only(in: CarOut) {}
+
+// ---------- záře brzdových světel ----------
+
+struct GlowOut {
+    @builtin(position) clip: vec4f,
+    @location(0) at: vec2f,
+    @location(1) @interpolate(flat) strength: f32,
+};
+
+@vertex
+fn glow_vertex(@builtin(vertex_index) i: u32, @builtin(instance_index) lamp: u32) -> GlowOut {
+    let car = g.cars[lamp / 2u];
+    let corner = vec2f(f32(i & 1u), f32(i >> 1u)) * 2.0 - 1.0;
+    let forward = car.forward.xyz;
+    let left = normalize(vec3f(forward.z, 0.0, -forward.x));
+    let side = select(-1.0, 1.0, (lamp & 1u) == 0u);
+    let place = car.position.xyz - forward * 2.30 + left * side * 0.72 + vec3f(0.0, 0.75, 0.0);
+    // Zepředu světla vidět nejsou.
+    let visible = smoothstep(0.0, 0.35, dot(normalize(place - g.eye.xyz), forward));
+    var clip = g.view_projection * vec4f(place, 1.0);
+    let radius = 0.62;
+    let scale = length(vec3f(g.view_projection[0].y, g.view_projection[1].y, g.view_projection[2].y));
+    clip += vec4f(corner.x * radius * scale * g.size.y / g.size.x, corner.y * radius * scale * 0.7, 0.0, 0.0);
+    return GlowOut(clip, corner, car.forward.w * visible * car.position.w);
+}
+
+@fragment
+fn glow_fragment(in: GlowOut) -> @location(0) vec4f {
+    let fall = max(1.0 - length(in.at), 0.0);
+    return vec4f(vec3f(1.0, 0.10, 0.05) * fall * fall * in.strength * 0.55, 0.0);
+}
+
+// ---------- stopy na silnici ----------
+
+struct RibbonIn {
+    @location(0) position: vec3f,
+    @location(1) across: f32,  // -1 až 1
+    @location(2) station: f32, // číslo bodu trati
+    @location(3) value: f32,   // stopa: brzda, ztráta: -1 až 1
+    @location(4) kind: f32,
+};
+
+struct RibbonOut {
+    @builtin(position) clip: vec4f,
+    @location(0) world: vec3f,
+    @location(1) across: f32,
+    @location(2) station: f32,
+    @location(3) value: f32,
+    @location(4) @interpolate(flat) kind: f32,
+};
+
+@vertex
+fn ribbon_vertex(in: RibbonIn) -> RibbonOut {
+    var clip = g.view_projection * vec4f(in.position, 1.0);
+    // Kousek blíž ke kameře, ať se stopa netluče se silnicí.
+    clip.z *= 1.0015;
+    return RibbonOut(clip, in.position, in.across, in.station, in.value, in.kind);
+}
+
+@fragment
+fn ribbon_fragment(in: RibbonOut) -> @location(0) vec4f {
+    let edge = 1.0 - smoothstep(1.0 - min(fwidth(in.across) * 1.5, 0.9), 1.0, abs(in.across));
+    var color: vec3f;
+    var alpha: f32;
+    if (in.kind < 1.5) {
+        // Stopa auta. Kde se brzdí, je přes celou šířku, jinak tenká.
+        color = select(g.reference.rgb, g.mine.rgb, in.kind < 0.5);
+        let at = select(g.ribbon.y, g.ribbon.x, in.kind < 0.5);
+        let ahead = in.station - at;
+        let braking = smoothstep(0.08, 0.2, in.value);
+        let thin = 1.0 - smoothstep(0.30, 0.36 + fwidth(in.across), abs(in.across));
+        alpha = mix(thin * 0.80, edge * 0.92, braking);
+        alpha *= (1.0 - smoothstep(40.0, 85.0, ahead)) * smoothstep(-60.0, -25.0, ahead) * g.ribbon.w;
+    } else if (in.kind < 2.5) {
+        // Ztráta a zisk, při pohledu na celou trať širší než silnice, ať je vidět.
+        if (g.size.z < 0.5) {
+            discard;
+        }
+        color = mix(vec3f(0.90), select(g.gain.rgb, g.loss.rgb, in.value > 0.0), smoothstep(0.08, 0.40, abs(in.value)));
+        return vec4f(color, edge);
+    } else {
+        // Mezera mezi auty: šipky ve směru jízdy.
+        let low = min(g.ribbon.x, g.ribbon.y);
+        let high = max(g.ribbon.x, g.ribbon.y);
+        if (in.station < low || in.station > high) {
+            discard;
+        }
+        let losing = g.ribbon.x < g.ribbon.y;
+        color = select(g.gain.rgb, g.loss.rgb, losing);
+        let step_length = g.size.w / g.ribbon.z;
+        let along = in.station * step_length + abs(in.across) * 1.1;
+        let arrow = abs(fract(along / 2.4) - 0.5) * 2.0;
+        let soft = clamp(fwidth(along) / 1.2, 0.02, 0.5);
+        let shape = mix(smoothstep(0.42 - soft, 0.42 + soft, arrow), 0.55, smoothstep(0.35, 0.5, soft));
+        let ends = smoothstep(0.55, 1.1, in.station - low) * smoothstep(0.75, 1.3, high - in.station);
+        alpha = (0.16 + 0.80 * shape) * edge * ends * g.ribbon.w;
+    }
+    let lit = mix(0.70, 1.0, sunlight(in.world, vec3f(0.0, 1.0, 0.0)));
+    // Barva stopy má být stejná jako v grafech, proto neprochází převodem světla.
+    return vec4f(color * lit, alpha);
+}
