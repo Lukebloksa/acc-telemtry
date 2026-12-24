@@ -16,18 +16,29 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             target
           key: windows-${{ hashFiles('Cargo.lock') }}
-      - run: cargo build --example idle --locked
       - shell: pwsh
         run: |
-          foreach ($v in '1440 860 1120 620','1360 820 1000 620','1440 860 1000 620','1000 700 800 500') {
-            Write-Host "== $v"
-            $p = Start-Process target/debug/examples/idle.exe -ArgumentList $v -PassThru -Wait -RedirectStandardOutput out.txt
-            Get-Content out.txt
-            Write-Host "CPU $($p.TotalProcessorTime.TotalSeconds)"
+          foreach ($v in @('old','5ce5896'),@('new','67250c5')) {
+            git worktree add "../$($v[0])" $v[1]
+            Push-Location "../$($v[0])"
+            cargo build --release --locked --target-dir ../shared
+            Pop-Location
+            Copy-Item ../shared/release/acc-telemetrie.exe "$($v[0]).exe"
           }
+          Get-CimInstance Win32_Processor | Select-Object Name, NumberOfLogicalProcessors | Format-List
+          foreach ($round in 1..3) { foreach ($n in 'old','new') {
+            $app = Start-Process "./$n.exe" -PassThru
+            Start-Sleep 10; $app.Refresh(); $a = $app.CPU
+            Start-Sleep 10; $app.Refresh(); $b = $app.CPU
+            $t = ($app.Threads | Sort-Object TotalProcessorTime -Descending | Select-Object -First 6 | ForEach-Object { [math]::Round($_.TotalProcessorTime.TotalSeconds, 2) }) -join ' '
+            Write-Host "== $n start $a idle $($b - $a) threads $t"
+            Stop-Process -Id $app.Id; Start-Sleep 1
+          } }
