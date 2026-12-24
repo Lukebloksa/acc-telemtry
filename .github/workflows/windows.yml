@@ -1,0 +1,54 @@
+name: Windows
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  # Ať .exe nepotřebuje doinstalovat Visual C++ Redistributable.
+  RUSTFLAGS: -C target-feature=+crt-static
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: windows-${{ hashFiles('Cargo.lock') }}
+      - run: cargo fmt --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked
+      - name: Spustit .exe a ověřit, že otevře okno
+        shell: pwsh
+        run: |
+          $app = Start-Process target/release/acc-telemetrie.exe -PassThru
+          Start-Sleep -Seconds 12
+          $app.Refresh()
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $area = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $image = New-Object System.Drawing.Bitmap $area.Width, $area.Height
+          [System.Drawing.Graphics]::FromImage($image).CopyFromScreen($area.Location, [System.Drawing.Point]::Empty, $area.Size)
+          $image.Save("$pwd/okno.png")
+          if ($app.HasExited) { throw "Aplikace skončila s kódem $($app.ExitCode)" }
+          Write-Host "Okno: '$($app.MainWindowTitle)', paměť: $([int]($app.WorkingSet64 / 1MB)) MB, procesor za 12 s: $($app.CPU) s"
+          if ($app.MainWindowTitle -ne 'ACC Telemetry') { throw 'Okno se neotevřelo' }
+          if (Get-NetTCPConnection -OwningProcess $app.Id -ErrorAction SilentlyContinue) { throw 'Aplikace otevřela síť' }
+          Stop-Process -Id $app.Id
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: snimek-okna
+          path: okno.png
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        with:
+          name: acc-telemetrie
+          path: target/release/acc-telemetrie.exe
