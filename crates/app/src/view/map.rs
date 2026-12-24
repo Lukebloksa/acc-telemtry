@@ -18,7 +18,9 @@ const MIN_LABEL_LOSS: f32 = 0.05;
 pub fn show(ui: &mut Ui, comparison: &Comparison, view: &mut View, height: f32) {
     let p = palette(ui);
     let (response, painter) = ui.allocate_painter(vec2(ui.available_width(), height), Sense::click_and_drag());
-    let Some(points) = project(&comparison.reference_trace, response.rect.shrink2(vec2(26.0, 18.0))) else {
+    // Vpravo je víc místa, popisky zatáček začínají u trati a míří doprava.
+    let track_area = Rect::from_min_max(response.rect.min + vec2(18.0, 18.0), response.rect.max - vec2(54.0, 18.0));
+    let Some(points) = project(&comparison.reference_trace, track_area) else {
         let text = "These laps have no track position data";
         painter.text(response.rect.center(), Align2::CENTER_CENTER, text, body(14.0), p.muted);
         return;
@@ -106,7 +108,7 @@ fn labels(painter: &eframe::egui::Painter, area: Rect, comparison: &Comparison, 
         let cost = |(rect, distance): &(Rect, f32)| {
             let covered = track.iter().filter(|t| rect.expand(5.0).contains(**t)).count() as f32;
             let overlaps = taken.iter().any(|t| t.intersects(rect.expand(3.0))) || !area.contains_rect(*rect);
-            covered * 20.0 + distance + if overlaps { 10_000.0 } else { 0.0 }
+            covered * 60.0 + distance + if overlaps { 10_000.0 } else { 0.0 }
         };
         let Some((rect, _)) = spots.min_by(|a, b| cost(a).total_cmp(&cost(b))) else { continue };
         painter.galley(rect.min, name.clone(), p.ink);
