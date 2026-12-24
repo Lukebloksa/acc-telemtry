@@ -411,10 +411,10 @@ impl SceneRenderer {
             pass.set_pipeline(&self.pipelines.shadow_tree);
             self.draw_trees(&mut pass, &ranges);
             pass.set_pipeline(&self.pipelines.shadow_car);
-            for car in 0..2 {
+            for (car, shown) in (0..).zip(&frame.cars) {
                 // Skoro neviditelné auto nemá vrhat plný stín.
-                if frame.cars[car].alpha > 0.6 {
-                    self.draw_car(&mut pass, car as u32);
+                if shown.alpha > 0.6 {
+                    self.draw_car(&mut pass, car);
                 }
             }
         }
@@ -436,9 +436,9 @@ impl SceneRenderer {
             let p = &self.pipelines;
             pass.set_bind_group(0, &self.bind, &[]);
             pass.set_pipeline(&p.car);
-            for car in 0..2 {
-                if frame.cars[car].alpha > 0.99 {
-                    self.draw_car(&mut pass, car as u32);
+            for (car, shown) in (0..).zip(&frame.cars) {
+                if shown.alpha > 0.99 {
+                    self.draw_car(&mut pass, car);
                 }
             }
             pass.set_pipeline(&p.tree);
@@ -453,12 +453,12 @@ impl SceneRenderer {
                 pass.set_vertex_buffer(0, ribbons.vertices.slice(..));
                 pass.draw(0..ribbons.count, 0..1);
             }
-            for car in 0..2 {
-                if (0.01..=0.99).contains(&frame.cars[car].alpha) {
+            for (car, shown) in (0..).zip(&frame.cars) {
+                if (0.01..=0.99).contains(&shown.alpha) {
                     pass.set_pipeline(&p.ghost_depth);
-                    self.draw_car(&mut pass, car as u32);
+                    self.draw_car(&mut pass, car);
                     pass.set_pipeline(&p.ghost);
-                    self.draw_car(&mut pass, car as u32);
+                    self.draw_car(&mut pass, car);
                 }
             }
             pass.set_pipeline(&p.glow);
