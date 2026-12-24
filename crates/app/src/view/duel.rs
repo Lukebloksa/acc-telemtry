@@ -3,7 +3,7 @@
 use std::{
     sync::{
         Arc,
-        mpsc::{self, Receiver},
+        mpsc::{self, Receiver, TryRecvError},
     },
     thread,
 };
@@ -47,7 +47,10 @@ const LEAST_DETAIL: f32 = 0.5;
 const TOOLBAR_WIDTH: f32 = 880.0;
 
 pub struct Duel {
+    graphics: Option<RenderState>,
     renderer: Option<SceneRenderer>,
+    /// Příprava grafiky trvá, proto začne na pozadí a až s prvním porovnáním. Při závodění tak nic nestojí.
+    starting: Option<Receiver<SceneRenderer>>,
     world: WorldState,
     /// Pro která kola jsou připravené dráhy aut.
     paths_for: Option<(String, String, String)>,
@@ -77,7 +80,9 @@ struct WorldState {
 impl Duel {
     pub fn new(state: Option<&RenderState>) -> Self {
         Self {
-            renderer: state.map(SceneRenderer::new),
+            graphics: state.cloned(),
+            renderer: None,
+            starting: None,
             world: WorldState::default(),
             paths_for: None,
             paths: None,
@@ -174,10 +179,10 @@ impl Duel {
             painter.rect_filled(rect, 0.0, p.panel);
             painter.text(rect.center(), Align2::CENTER_CENTER, text, body(15.0), p.muted);
         };
-        let Some(renderer) = &mut self.renderer else {
+        if self.graphics.is_none() {
             return message("3D view needs a graphics card with DirectX 12 or Vulkan");
-        };
-        let (Some(world), Some(paths)) = (&self.world.ready, &self.paths) else {
+        }
+        let (Some(renderer), Some(world), Some(paths)) = (&mut self.renderer, &self.world.ready, &self.paths) else {
             let text = if self.world.failed.is_some() {
                 "These laps have no track position data"
             } else {
@@ -253,10 +258,30 @@ impl Duel {
 
     /// Připraví trať a dráhy aut, když se změnila kola.
     fn prepare(&mut self, ctx: &egui::Context, session: &Session) {
-        let Some(renderer) = &mut self.renderer else { return };
+        let Some(graphics) = &self.graphics else { return };
         let (Some((fastest, trace)), Some(comparison)) = (session.fastest(), &session.comparison) else { return };
+        if self.renderer.is_none() {
+            let starting = self.starting.get_or_insert_with(|| {
+                let (sender, receiver) = mpsc::channel();
+                let (graphics, ctx) = (graphics.clone(), ctx.clone());
+                thread::spawn(move || {
+                    let _ = sender.send(SceneRenderer::new(&graphics));
+                    ctx.request_repaint();
+                });
+                receiver
+            });
+            match starting.try_recv() {
+                Ok(renderer) => self.renderer = Some(renderer),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.graphics = None;
+                    return;
+                }
+            }
+        }
         let world = &mut self.world;
-        if let Some((lap, receiver)) = &world.building
+        if let Some(renderer) = &mut self.renderer
+            && let Some((lap, receiver)) = &world.building
             && let Ok(built) = receiver.try_recv()
         {
             match built {
@@ -290,7 +315,7 @@ impl Duel {
             world.building = Some((fastest.to_owned(), receiver));
         }
 
-        let Some(ready) = &world.ready else { return };
+        let (Some(renderer), Some(ready)) = (&mut self.renderer, &world.ready) else { return };
         let wanted =
             (world.lap.clone().unwrap_or_default(), comparison.mine.id.clone(), comparison.reference.id.clone());
         if self.paths_for.as_ref() != Some(&wanted) {

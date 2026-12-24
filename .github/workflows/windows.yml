@@ -39,6 +39,12 @@ jobs:
           $image.Save("$pwd/okno.png")
           if ($app.HasExited) { throw "Aplikace skončila s kódem $($app.ExitCode)" }
           Write-Host "Okno: '$($app.MainWindowTitle)', paměť: $([int]($app.WorkingSet64 / 1MB)) MB, procesor za 12 s: $($app.CPU) s"
+          $before = $app.CPU
+          Start-Sleep -Seconds 10
+          $app.Refresh()
+          $idle = $app.CPU - $before
+          Write-Host "V klidu za dalších 10 s: procesor $idle s"
+          if ($idle -gt 1) { throw 'Okno zatěžuje procesor, i když se nic neděje' }
           if ($app.MainWindowTitle -ne 'ACC Telemetry') { throw 'Okno se neotevřelo' }
           if (Get-NetTCPConnection -OwningProcess $app.Id -ErrorAction SilentlyContinue) { throw 'Aplikace otevřela síť' }
           Stop-Process -Id $app.Id
