@@ -43,7 +43,8 @@ cargo test            # testy
 
 - `crates/core` čte hru, skládá a ukládá kola a počítá porovnání.
 - `crates/app` je okno. Barvy a písma jsou v `theme.rs`, rozvržení v `app.rs`, 3D ve složce `scene`.
-- `tools/car` vyrábí model auta (`car.bin`). Python je potřeba jen při jeho změně.
+- `tools/car` vyrábí model auta (`car.bin`) a `tools/trees` obrázky větví a listí (`foliage.bin`). Python je potřeba jen
+  při jejich změně.
 
 Hotové `.exe` je na GitHubu v záložce **Actions** u každého běhu dole v části *Artifacts*.
 

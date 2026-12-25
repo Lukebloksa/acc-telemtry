@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "acc-telemetrie"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "acc-telemetrie-core",
  "bytemuck",
@@ -16,7 +16,7 @@ dependencies = [
 
 [[package]]
 name = "acc-telemetrie-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "flate2",

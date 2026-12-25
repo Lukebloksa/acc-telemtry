@@ -15,7 +15,7 @@ use super::{
     camera::Camera,
     models::{self, CAR_VERTEX_BYTES, TreeVertex, WHEELS},
     motion::{CarPath, Pose},
-    world::{MAX_TREES, SUN, Tree, World, WorldVertex},
+    world::{MAX_TREES, Mesh, SUN, Tree, World, WorldVertex},
 };
 
 const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -24,8 +24,8 @@ const SAMPLES: u32 = 4;
 const SHADOW_SIZE: u32 = 2048;
 /// Větší obrázek by na notebooku zbytečně brzdil, roztažení není poznat.
 const MAX_PIXELS: f32 = 2_800_000.0;
-/// Do jaké dálky mají stromy podrobný model.
-const NEAR_TREES_M: f32 = 170.0;
+/// Do jaké dálky mají stromy podrobný a střední model.
+const TREE_REACH_M: [f32; 2] = [75.0, 260.0];
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -106,9 +106,24 @@ struct GpuMesh {
     count: u32,
 }
 
+/// Kus krajiny, který se kreslí, jen když je vidět.
+struct Chunk {
+    indices: Range<u32>,
+    middle: Vec3,
+    radius: f32,
+}
+
+struct ChunkedMesh {
+    mesh: GpuMesh,
+    chunks: Vec<Chunk>,
+}
+
+/// Boční roviny pohledu. Co je celé za některou z nich, nemá smysl kreslit.
+struct Frustum([Vec4; 4]);
+
 struct GpuWorld {
-    land: GpuMesh,
-    objects: GpuMesh,
+    land: ChunkedMesh,
+    objects: ChunkedMesh,
     trees: Vec<Tree>,
     length_m: f32,
 }
@@ -125,6 +140,7 @@ struct Pipelines {
     car: wgpu::RenderPipeline,
     ghost_depth: wgpu::RenderPipeline,
     ghost: wgpu::RenderPipeline,
+    glass: wgpu::RenderPipeline,
     glow: wgpu::RenderPipeline,
     ribbon: wgpu::RenderPipeline,
     shadow_land: wgpu::RenderPipeline,
@@ -142,9 +158,9 @@ pub struct SceneRenderer {
     bind: wgpu::BindGroup,
     light_binds: [wgpu::BindGroup; 2],
     shadow_layers: [wgpu::TextureView; 2],
-    car: [GpuMesh; 3],
+    car: [GpuMesh; 4],
     cars: wgpu::Buffer,
-    tree_meshes: [GpuMesh; 4],
+    tree_meshes: [GpuMesh; 6],
     trees: wgpu::Buffer,
     world: Option<GpuWorld>,
     ribbons: Option<Ribbons>,
@@ -200,12 +216,38 @@ impl SceneRenderer {
             wgpu::util::TextureDataOrder::LayerMajor,
             include_bytes!("../../assets/digits.bin"),
         );
+        let foliage = device
+            .create_texture_with_data(
+                &queue,
+                &wgpu::TextureDescriptor {
+                    label: Some("listí"),
+                    size: wgpu::Extent3d {
+                        width: models::FOLIAGE_SIZE,
+                        height: models::FOLIAGE_SIZE,
+                        depth_or_array_layers: 2,
+                    },
+                    mip_level_count: models::FOLIAGE_SIZE.ilog2() + 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rg8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::LayerMajor,
+                models::FOLIAGE,
+            )
+            .create_view(&Default::default());
         let linear = wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         };
         let sampler = device.create_sampler(&linear);
+        let foliage_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 4,
+            ..linear
+        });
         let shadow_sampler = device
             .create_sampler(&wgpu::SamplerDescriptor { compare: Some(wgpu::CompareFunction::LessEqual), ..linear });
 
@@ -221,6 +263,8 @@ impl SceneRenderer {
             multisampled: false,
         };
         let fragment = wgpu::ShaderStages::FRAGMENT;
+        let foliage_type =
+            texture_type(wgpu::TextureSampleType::Float { filterable: true }, wgpu::TextureViewDimension::D2Array);
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("scéna"),
             entries: &[
@@ -233,11 +277,17 @@ impl SceneRenderer {
                     texture_type(wgpu::TextureSampleType::Float { filterable: true }, wgpu::TextureViewDimension::D2),
                 ),
                 entry(4, fragment, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
+                entry(5, fragment, foliage_type),
+                entry(6, fragment, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
             ],
         });
         let light_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("slunce"),
-            entries: &[entry(0, wgpu::ShaderStages::VERTEX, uniform_type(64))],
+            entries: &[
+                entry(0, wgpu::ShaderStages::VERTEX, uniform_type(64)),
+                entry(1, fragment, foliage_type),
+                entry(2, fragment, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
+            ],
         });
         let resource = |binding, resource| wgpu::BindGroupEntry { binding, resource };
         let shadow_view = shadow.create_view(&wgpu::TextureViewDescriptor {
@@ -254,13 +304,19 @@ impl SceneRenderer {
                 resource(2, wgpu::BindingResource::Sampler(&shadow_sampler)),
                 resource(3, wgpu::BindingResource::TextureView(&digits_view)),
                 resource(4, wgpu::BindingResource::Sampler(&sampler)),
+                resource(5, wgpu::BindingResource::TextureView(&foliage)),
+                resource(6, wgpu::BindingResource::Sampler(&foliage_sampler)),
             ],
         });
         let light_binds = [&lights[0], &lights[1]].map(|buffer| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("slunce"),
                 layout: &light_layout,
-                entries: &[resource(0, buffer.as_entire_binding())],
+                entries: &[
+                    resource(0, buffer.as_entire_binding()),
+                    resource(1, wgpu::BindingResource::TextureView(&foliage)),
+                    resource(2, wgpu::BindingResource::Sampler(&foliage_sampler)),
+                ],
             })
         });
 
@@ -282,7 +338,7 @@ impl SceneRenderer {
             car: models::car().map(|part| mesh(&device, part.vertices, &part.indices)),
             cars: instances("auta", 10 * size_of::<CarInstance>()),
             tree_meshes: models::trees().map(|t| mesh(&device, cast_slice(&t.vertices), &t.indices)),
-            trees: instances("stromy", MAX_TREES * size_of::<Tree>()),
+            trees: instances("stromy", 3 * MAX_TREES * size_of::<Tree>()),
             world: None,
             ribbons: None,
             target: None,
@@ -295,8 +351,8 @@ impl SceneRenderer {
 
     pub fn set_world(&mut self, world: &World) {
         self.world = Some(GpuWorld {
-            land: mesh(&self.device, cast_slice(&world.land.vertices), &world.land.indices),
-            objects: mesh(&self.device, cast_slice(&world.objects.vertices), &world.objects.indices),
+            land: ChunkedMesh::new(&self.device, &world.land),
+            objects: ChunkedMesh::new(&self.device, &world.objects),
             trees: world.trees.clone(),
             length_m: world.length_m,
         });
@@ -382,23 +438,34 @@ impl SceneRenderer {
         let instances: Vec<CarInstance> = frame.cars.iter().flat_map(car_instances).collect();
         self.queue.write_buffer(&self.cars, 0, cast_slice(&instances));
 
-        // Stromy: blízké podrobně, ostatní zjednodušeně. V jednom poli za sebou, skupina má svůj rozsah.
-        let mut groups: [Vec<Tree>; 4] = Default::default();
-        for tree in &world.trees {
-            let far = Vec3::from(tree.position).distance(frame.camera.eye) > NEAR_TREES_M;
-            groups[usize::from(tree.kind > 0.5) + 2 * usize::from(far)].push(*tree);
-        }
-        let mut ranges: [Range<u32>; 4] = Default::default();
+        // Pohled kamery a dva pohledy slunce. Každý kreslí jen to, co do něj zasahuje.
+        let frustums = [&frame.camera.view_projection, &light[0], &light[1]].map(Frustum::new);
+        // Stromy: blízké podrobně, vzdálené zjednodušeně. V jednom poli za sebou, skupina má svůj rozsah.
+        let mut ranges: [[Range<u32>; 6]; 3] = Default::default();
         let mut start = 0;
-        for (range, group) in ranges.iter_mut().zip(&groups) {
-            let end = start + group.len() as u32;
-            *range = start..end;
-            self.queue.write_buffer(&self.trees, u64::from(start) * size_of::<Tree>() as u64, cast_slice(group));
-            start = end;
+        for (pass, (frustum, ranges)) in frustums.iter().zip(&mut ranges).enumerate() {
+            let mut groups: [Vec<Tree>; 6] = Default::default();
+            for tree in &world.trees {
+                let foot = Vec3::from(tree.position);
+                if !frustum.sees(foot + Vec3::Y * tree.height * 0.5, tree.height * 0.6) {
+                    continue;
+                }
+                let distance = foot.distance(frame.camera.eye);
+                let far = TREE_REACH_M.iter().filter(|reach| distance > **reach).count();
+                // Ve velkém stínu podrobnosti vidět nejsou.
+                let far = if pass == 2 { far.max(1) } else { far };
+                groups[usize::from(tree.kind > 0.5) + 2 * far].push(*tree);
+            }
+            for (range, group) in ranges.iter_mut().zip(&groups) {
+                let end = start + group.len() as u32;
+                *range = start..end;
+                self.queue.write_buffer(&self.trees, u64::from(start) * size_of::<Tree>() as u64, cast_slice(group));
+                start = end;
+            }
         }
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        for (layer, bind) in self.shadow_layers.iter().zip(&self.light_binds) {
+        for (i, (layer, bind)) in self.shadow_layers.iter().zip(&self.light_binds).enumerate() {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("stíny"),
                 depth_stencil_attachment: Some(depth_attachment(layer, 1.0, wgpu::StoreOp::Store)),
@@ -406,10 +473,10 @@ impl SceneRenderer {
             });
             pass.set_bind_group(0, bind, &[]);
             pass.set_pipeline(&self.pipelines.shadow_land);
-            world.land.draw(&mut pass, 0..1);
-            world.objects.draw(&mut pass, 0..1);
+            world.land.draw(&mut pass, &frustums[i + 1]);
+            world.objects.draw(&mut pass, &frustums[i + 1]);
             pass.set_pipeline(&self.pipelines.shadow_tree);
-            self.draw_trees(&mut pass, &ranges);
+            self.draw_trees(&mut pass, &ranges[i + 1]);
             pass.set_pipeline(&self.pipelines.shadow_car);
             for (car, shown) in (0..).zip(&frame.cars) {
                 // Skoro neviditelné auto nemá vrhat plný stín.
@@ -442,10 +509,10 @@ impl SceneRenderer {
                 }
             }
             pass.set_pipeline(&p.tree);
-            self.draw_trees(&mut pass, &ranges);
+            self.draw_trees(&mut pass, &ranges[0]);
             pass.set_pipeline(&p.land);
-            world.objects.draw(&mut pass, 0..1);
-            world.land.draw(&mut pass, 0..1);
+            world.objects.draw(&mut pass, &frustums[0]);
+            world.land.draw(&mut pass, &frustums[0]);
             pass.set_pipeline(&p.sky);
             pass.draw(0..3, 0..1);
             if let Some(ribbons) = &self.ribbons {
@@ -453,6 +520,8 @@ impl SceneRenderer {
                 pass.set_vertex_buffer(0, ribbons.vertices.slice(..));
                 pass.draw(0..ribbons.count, 0..1);
             }
+            pass.set_pipeline(&p.glass);
+            self.draw_glass(&mut pass, &frame.cars, |alpha| alpha > 0.99);
             for (car, shown) in (0..).zip(&frame.cars) {
                 if (0.01..=0.99).contains(&shown.alpha) {
                     pass.set_pipeline(&p.ghost_depth);
@@ -461,6 +530,8 @@ impl SceneRenderer {
                     self.draw_car(&mut pass, car);
                 }
             }
+            pass.set_pipeline(&p.glass);
+            self.draw_glass(&mut pass, &frame.cars, |alpha| (0.01..=0.99).contains(&alpha));
             pass.set_pipeline(&p.glow);
             pass.draw(0..4, 0..4);
         }
@@ -476,7 +547,14 @@ impl SceneRenderer {
         self.car[2].draw(pass, first + 3..first + 5);
     }
 
-    fn draw_trees(&self, pass: &mut wgpu::RenderPass<'_>, ranges: &[Range<u32>; 4]) {
+    fn draw_glass(&self, pass: &mut wgpu::RenderPass<'_>, cars: &[CarFrame; 2], shown: impl Fn(f32) -> bool) {
+        pass.set_vertex_buffer(1, self.cars.slice(..));
+        for (car, _) in (0..).zip(cars).filter(|(_, car)| shown(car.alpha)) {
+            self.car[3].draw(pass, car * 5..car * 5 + 1);
+        }
+    }
+
+    fn draw_trees(&self, pass: &mut wgpu::RenderPass<'_>, ranges: &[Range<u32>; 6]) {
         pass.set_vertex_buffer(1, self.trees.slice(..));
         for (mesh, range) in self.tree_meshes.iter().zip(ranges) {
             mesh.draw(pass, range.clone());
@@ -515,6 +593,47 @@ impl SceneRenderer {
             None => self.texture = Some(egui.register_native_texture(&self.device, &target.resolved, filter)),
         }
         self.target = Some(target);
+    }
+}
+
+impl Frustum {
+    fn new(matrix: &Mat4) -> Self {
+        let [x, y, w] = [0, 1, 3].map(|row| matrix.row(row));
+        Self([w + x, w - x, w + y, w - y].map(|plane| plane / plane.truncate().length()))
+    }
+
+    fn sees(&self, middle: Vec3, radius: f32) -> bool {
+        self.0.iter().all(|plane| plane.dot(middle.extend(1.0)) > -radius)
+    }
+}
+
+impl ChunkedMesh {
+    /// Seřadí trojúhelníky podle čtverců krajiny.
+    fn new(device: &wgpu::Device, source: &Mesh) -> Self {
+        const CELL: f32 = 140.0;
+        let place = |i: u32| Vec3::from(source.vertices[i as usize].position);
+        let cell = |t: &[u32; 3]| ((place(t[0]).x / CELL).floor() as i32, (place(t[0]).z / CELL).floor() as i32);
+        let mut triangles = source.indices.as_chunks::<3>().0.to_vec();
+        triangles.sort_by_cached_key(cell);
+        let mut chunks = Vec::new();
+        let mut start = 0;
+        for group in triangles.chunk_by(|a, b| cell(a) == cell(b)) {
+            let points = || group.iter().flatten().map(|i| place(*i));
+            let low = points().fold(Vec3::MAX, Vec3::min);
+            let high = points().fold(Vec3::MIN, Vec3::max);
+            let end = start + group.len() as u32 * 3;
+            chunks.push(Chunk { indices: start..end, middle: (low + high) / 2.0, radius: low.distance(high) / 2.0 });
+            start = end;
+        }
+        Self { mesh: mesh(device, cast_slice(&source.vertices), cast_slice(&triangles)), chunks }
+    }
+
+    fn draw(&self, pass: &mut wgpu::RenderPass<'_>, frustum: &Frustum) {
+        pass.set_vertex_buffer(0, self.mesh.vertices.slice(..));
+        pass.set_index_buffer(self.mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+        for chunk in self.chunks.iter().filter(|chunk| frustum.sees(chunk.middle, chunk.radius)) {
+            pass.draw_indexed(chunk.indices.clone(), 0, 0..1);
+        }
     }
 }
 
@@ -592,7 +711,7 @@ fn car_instances(car: &CarFrame) -> [CarInstance; 5] {
 
 impl Pipelines {
     fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, light_layout: &wgpu::BindGroupLayout) -> Self {
-        use wgpu::VertexFormat::{Float32, Float32x2, Float32x3, Float32x4, Snorm8x4, Snorm16x4, Uint32};
+        use wgpu::VertexFormat::{Float32, Float32x2, Float32x3, Float32x4, Snorm16x4, Uint32};
         let module = |label, source: &'static str| {
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
@@ -623,6 +742,7 @@ impl Pipelines {
             attribute(1, 12, Float32x3),
             attribute(2, 24, Float32),
             attribute(3, 28, Float32),
+            attribute(9, 32, Float32x2),
         ];
         let tree_place = [
             attribute(4, 0, Float32x3),
@@ -631,7 +751,7 @@ impl Pipelines {
             attribute(7, 20, Float32),
             attribute(8, 24, Float32),
         ];
-        let car = [attribute(0, 0, Snorm16x4), attribute(1, 8, Snorm8x4), attribute(7, 8, Uint32)];
+        let car = [attribute(0, 0, Snorm16x4), attribute(1, 8, Snorm16x4), attribute(7, 12, Uint32)];
         let car_place = [
             attribute(2, 0, Float32x4),
             attribute(3, 16, Float32x4),
@@ -676,7 +796,11 @@ impl Pipelines {
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
-                multisample: wgpu::MultisampleState { count: SAMPLES, ..Default::default() },
+                multisample: wgpu::MultisampleState {
+                    count: SAMPLES,
+                    alpha_to_coverage_enabled: spec.cut_out,
+                    ..Default::default()
+                },
                 fragment: Some(wgpu::FragmentState {
                     module: &scene,
                     entry_point: Some(spec.fragment),
@@ -687,30 +811,36 @@ impl Pipelines {
                 cache: None,
             })
         };
-        let shadow_pipeline = |entry: &str, buffers: &[Option<wgpu::VertexBufferLayout<'_>>], slope| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(entry),
-                layout: Some(&shadow_layout),
-                vertex: wgpu::VertexState {
-                    module: &shadow,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    buffers,
-                },
-                primitive: Default::default(),
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::Less),
-                    stencil: Default::default(),
-                    bias: wgpu::DepthBiasState { constant: 1, slope_scale: slope, clamp: 0.0 },
-                }),
-                multisample: Default::default(),
-                fragment: None,
-                multiview_mask: None,
-                cache: None,
-            })
-        };
+        let shadow_pipeline =
+            |entry: &str, buffers: &[Option<wgpu::VertexBufferLayout<'_>>], cut: Option<&str>, slope| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(entry),
+                    layout: Some(&shadow_layout),
+                    vertex: wgpu::VertexState {
+                        module: &shadow,
+                        entry_point: Some(entry),
+                        compilation_options: Default::default(),
+                        buffers,
+                    },
+                    primitive: Default::default(),
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: DEPTH,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(wgpu::CompareFunction::Less),
+                        stencil: Default::default(),
+                        bias: wgpu::DepthBiasState { constant: 1, slope_scale: slope, clamp: 0.0 },
+                    }),
+                    multisample: Default::default(),
+                    fragment: cut.map(|entry| wgpu::FragmentState {
+                        module: &shadow,
+                        entry_point: Some(entry),
+                        compilation_options: Default::default(),
+                        targets: &[],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
 
         let solid = Spec {
             vertex: "land_vertex",
@@ -721,6 +851,7 @@ impl Pipelines {
             blend: None,
             write: wgpu::ColorWrites::ALL,
             depth_write: true,
+            cut_out: false,
         };
         let car_solid = Spec {
             vertex: "car_vertex",
@@ -729,14 +860,13 @@ impl Pipelines {
             cull: Some(wgpu::Face::Back),
             ..solid
         };
-        let over = Some(wgpu::BlendState {
-            color: wgpu::BlendState::ALPHA_BLENDING.color,
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Zero,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-        });
+        // Průhlednost výsledného obrázku se nemění, je celý krytý.
+        let over_alpha = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Zero,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let over = Some(wgpu::BlendState { color: wgpu::BlendState::ALPHA_BLENDING.color, alpha: over_alpha });
         let add = wgpu::BlendComponent {
             src_factor: wgpu::BlendFactor::One,
             dst_factor: wgpu::BlendFactor::One,
@@ -750,8 +880,15 @@ impl Pipelines {
                 depth_write: false,
                 ..solid
             }),
-            land: scene_pipeline(solid),
-            tree: scene_pipeline(Spec { vertex: "tree_vertex", fragment: "tree_fragment", buffers: &tree, ..solid }),
+            land: scene_pipeline(Spec { write: wgpu::ColorWrites::COLOR, cut_out: true, ..solid }),
+            tree: scene_pipeline(Spec {
+                vertex: "tree_vertex",
+                fragment: "tree_fragment",
+                buffers: &tree,
+                write: wgpu::ColorWrites::COLOR,
+                cut_out: true,
+                ..solid
+            }),
             car: scene_pipeline(car_solid),
             ghost_depth: scene_pipeline(Spec {
                 fragment: "car_depth_only",
@@ -759,6 +896,15 @@ impl Pipelines {
                 ..car_solid
             }),
             ghost: scene_pipeline(Spec { blend: over, ..car_solid }),
+            glass: scene_pipeline(Spec {
+                fragment: "glass_fragment",
+                blend: Some(wgpu::BlendState {
+                    color: wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING.color,
+                    alpha: over_alpha,
+                }),
+                depth_write: false,
+                ..car_solid
+            }),
             glow: scene_pipeline(Spec {
                 vertex: "glow_vertex",
                 fragment: "glow_fragment",
@@ -776,9 +922,9 @@ impl Pipelines {
                 depth_write: false,
                 ..solid
             }),
-            shadow_land: shadow_pipeline("land", &land, 2.0),
-            shadow_tree: shadow_pipeline("tree", &tree, 2.0),
-            shadow_car: shadow_pipeline("car", &car, 1.5),
+            shadow_land: shadow_pipeline("land", &land, None, 2.0),
+            shadow_tree: shadow_pipeline("tree", &tree, Some("tree_cut"), 2.0),
+            shadow_car: shadow_pipeline("car", &car, None, 1.5),
         }
     }
 }
@@ -793,4 +939,6 @@ struct Spec<'a> {
     blend: Option<wgpu::BlendState>,
     write: wgpu::ColorWrites,
     depth_write: bool,
+    /// Průhlednost vyřízne okraje listí místo míchání barev.
+    cut_out: bool,
 }

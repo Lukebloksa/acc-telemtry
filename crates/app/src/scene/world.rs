@@ -25,6 +25,14 @@ const COARSE: i32 = 6;
 const FINE_REACH: f32 = 44.0;
 const MARGIN: f32 = 1100.0;
 pub const MAX_TREES: usize = 16_000;
+/// Od středu svodidla: zpevněná plocha a kus trávy.
+const RAIL_GAP: f32 = 4.5;
+const STAND_ROWS: usize = 11;
+const STAND_ROW: f32 = 0.85;
+const STAND_DEPTH: f32 = STAND_ROWS as f32 * STAND_ROW + 1.5;
+/// Průřez jednoho pásu svodidla: výška a jak moc vystupuje k trati.
+const RAIL: [(f32, f32); 7] =
+    [(0.0, 0.0), (0.05, 0.075), (0.11, 0.085), (0.155, 0.015), (0.20, 0.085), (0.26, 0.075), (0.31, 0.0)];
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -47,6 +55,11 @@ pub mod surface {
     pub const POST: f32 = 4.0;
     pub const BOARD: f32 = 5.0;
     pub const GANTRY: f32 = 6.0;
+    pub const TYRES: f32 = 7.0;
+    pub const FENCE: f32 = 8.0;
+    pub const CROWD: f32 = 9.0;
+    pub const PLATE: f32 = 10.0;
+    pub const BANNER: f32 = 11.0;
 }
 
 #[repr(C)]
@@ -110,6 +123,13 @@ pub struct Station {
     run_off: [f32; 2],
     kerb: [f32; 2],
     line: f32,
+}
+
+/// Tribuna podél trati. `reach` je vzdálenost přední hrany od středu silnice.
+struct Stand {
+    stations: Vec<usize>,
+    sign: f32,
+    reach: f32,
 }
 
 pub struct World {
@@ -227,8 +247,13 @@ impl World {
         };
         world.build_road();
         world.build_terrain();
-        world.plant_trees();
+        let stands = world.place_stands(trace, track);
+        world.plant_trees(&stands);
         world.build_rails();
+        world.build_barriers();
+        for stand in &stands {
+            world.build_stand(stand);
+        }
         world.build_gantry();
         world.build_boards(trace, track);
         Some(world)
@@ -406,12 +431,18 @@ impl World {
         self.land = mesh;
     }
 
-    fn plant_trees(&mut self) {
+    fn plant_trees(&mut self, stands: &[Stand]) {
         let step = 10.5;
         let start = vec2(self.low.x - 560.0, self.low.z - 560.0);
         let columns = ((self.high.x - self.low.x + 1120.0) / step) as i32;
         let rows = ((self.high.z - self.low.z + 1120.0) / step) as i32;
         let mut trees = Vec::new();
+        let built: Vec<Vec2> = stands
+            .iter()
+            .flat_map(|stand| stand.stations.iter().map(|&i| (i, stand.sign * (stand.reach + STAND_DEPTH / 2.0))))
+            .map(|(i, across)| self.stations[i].centre + self.stations[i].left * across)
+            .map(|p| vec2(p.x, p.z))
+            .collect();
         for i in 0..columns {
             for j in 0..rows {
                 let random = |k: i32| self.noise.at(i * 7 + k * 131, j * 13 - k * 57);
@@ -420,6 +451,9 @@ impl World {
                 let distance = near.as_ref().map_or(200.0, |n| n.distance);
                 let edge = near.map_or(0.0, |n| self.edge(n.index, 0).max(self.edge(n.index, 1)));
                 if distance < edge + 15.0 + random(3) * 6.0 {
+                    continue;
+                }
+                if distance < 60.0 && built.iter().any(|p| p.distance(place) < 15.0) {
                     continue;
                 }
                 // Les má paseky, u trati je hustší, aby tvořil stěnu.
@@ -449,47 +483,236 @@ impl World {
         self.trees = trees.into_iter().take(MAX_TREES).map(|(_, tree)| tree).collect();
     }
 
-    /// Svodidla po obou stranách. V místech, kde by přešla přes jinou část trati, chybí.
-    fn build_rails(&mut self) {
+    /// Kde stojí svodidlo. V místech, kde by přešlo přes jinou část trati, chybí.
+    fn rail_points(&self, side: usize) -> Vec<Option<Vec3>> {
         let n = self.stations.len();
         let window = (90.0 / self.length_m * n as f32) as usize;
-        for side in 0..2 {
-            let sign = if side == 0 { 1.0 } else { -1.0 };
-            let place = |i: usize| {
-                let s = &self.stations[i % n];
-                let across = self.edge(i % n, side) + 4.5;
+        let sign = if side == 0 { 1.0 } else { -1.0 };
+        let mut points: Vec<Option<Vec3>> = (0..n)
+            .map(|i| {
+                let s = &self.stations[i];
+                let across = self.edge(i, side) + RAIL_GAP;
                 let point = s.centre + s.left * sign * across;
                 let own = self.lookup.near(vec2(point.x, point.z)).map_or(0.0, |near| near.distance);
-                let free = own > across - 1.5 && self.lookup.nearest_other(point, i % n, window) > HALF_ROAD + 6.0;
+                let free = own > across - 1.5 && self.lookup.nearest_other(point, i, window) > HALF_ROAD + 6.0;
                 free.then(|| vec3(point.x, self.ground(point.x, point.z), point.z))
+            })
+            .collect();
+        // Uvnitř těsné zatáčky by se svodidlo smrsklo do uzlu a kousek o pár metrech nic nechrání.
+        let step = self.length_m / n as f32;
+        let squeezed: Vec<bool> = (0..n)
+            .map(|i| match (points[i], points[(i + 1) % n]) {
+                (Some(a), Some(b)) => a.distance(b) < 0.5 * step,
+                _ => true,
+            })
+            .collect();
+        let least = (30.0 / step) as usize;
+        for i in 0..n {
+            let run = |forward: bool| {
+                (0..least).take_while(|k| !squeezed[if forward { i + k } else { i + n - 1 - k } % n]).count()
             };
-            let points: Vec<Option<Vec3>> = (0..n).map(place).collect();
+            if run(true) + run(false) < least {
+                points[i] = None;
+            }
+        }
+        points
+    }
+
+    /// Dva pásy vlnitého plechu na sloupcích, za nimi v rychlých místech a u zatáček plot.
+    fn build_rails(&mut self) {
+        let n = self.stations.len();
+        for side in 0..2 {
+            let sign = if side == 0 { 1.0 } else { -1.0 };
+            let points = self.rail_points(side);
             for i in 0..n {
-                let (Some(a), Some(b)) = (points[i], points[(i + 1) % n]) else { continue };
+                let next_i = (i + 1) % n;
+                let (Some(a), Some(b)) = (points[i], points[next_i]) else { continue };
                 if a.distance(b) < 0.4 {
                     continue;
                 }
-                let inward = self.stations[i].left * -sign;
+                let inward = [self.stations[i].left * -sign, self.stations[next_i].left * -sign];
                 let metres = i as f32 / n as f32 * self.length_m;
-                let next = metres + a.distance(b);
-                let vertex = |p: Vec3, up: f32, along: f32| WorldVertex {
-                    position: (p + Vec3::Y * up).into(),
-                    normal: inward.into(),
-                    road: [up, along, 0.0, 0.0],
-                    surface: surface::RAIL,
+                let along = [metres, metres + a.distance(b)];
+                for base in [0.34, 0.72] {
+                    let first = self.objects.vertices.len() as u32;
+                    for (k, &(up, out)) in RAIL.iter().enumerate() {
+                        let (low, high) = (RAIL[k.saturating_sub(1)], RAIL[(k + 1).min(RAIL.len() - 1)]);
+                        for (end, foot) in [a, b].into_iter().enumerate() {
+                            let normal = inward[end] * (high.0 - low.0) - Vec3::Y * (high.1 - low.1);
+                            self.objects.vertices.push(WorldVertex {
+                                position: (foot + inward[end] * out + Vec3::Y * (base + up)).into(),
+                                normal: normal.normalize_or(inward[end]).into(),
+                                road: [up, along[end], 0.0, 0.0],
+                                surface: surface::RAIL,
+                                beside: [0.0; 2],
+                            });
+                        }
+                    }
+                    for k in 0..RAIL.len() as u32 - 1 {
+                        let q = first + k * 2;
+                        self.objects.indices.extend([q, q + 1, q + 3, q, q + 3, q + 2]);
+                    }
+                }
+                let forward = (b - a).normalize_or(Vec3::Z);
+                if i.is_multiple_of(2) {
+                    let post = (vec3(-0.05, -0.4, -0.06), vec3(0.05, 1.06, 0.06));
+                    self.objects.cuboid(a - inward[0] * 0.09, inward[0], forward, post.0, post.1, surface::POST);
+                }
+                let fenced = |i: usize| self.stations[i].run_off[side] > 3.0 || along[0] < 260.0;
+                if !fenced(i) {
+                    continue;
+                }
+                let foot = [a - inward[0] * 0.55, b - inward[1] * 0.55];
+                let vertex = |end: usize, up: f32| WorldVertex {
+                    position: (foot[end] + Vec3::Y * up).into(),
+                    normal: inward[end].into(),
+                    road: [up, along[end], 0.0, 0.0],
+                    surface: surface::FENCE,
                     beside: [0.0; 2],
                 };
-                self.objects.quad([
-                    vertex(a, 0.32, metres),
-                    vertex(b, 0.32, next),
-                    vertex(b, 1.02, next),
-                    vertex(a, 1.02, metres),
-                ]);
+                self.objects.quad([vertex(0, 0.1), vertex(1, 0.1), vertex(1, 3.5), vertex(0, 3.5)]);
                 if i.is_multiple_of(2) {
-                    let along = (b - a).normalize_or(Vec3::Z);
-                    let post = (vec3(-0.06, -0.4, -0.06), vec3(0.06, 1.0, 0.06));
-                    self.objects.cuboid(a - inward * 0.1, inward, along, post.0, post.1, surface::POST);
+                    let post = (vec3(-0.04, -0.4, -0.04), vec3(0.04, 3.6, 0.04));
+                    self.objects.cuboid(foot[0] - inward[0] * 0.05, inward[0], forward, post.0, post.1, surface::POST);
                 }
+            }
+        }
+    }
+
+    /// Hradba z pneumatik před svodidlem na konci únikových zón.
+    fn build_barriers(&mut self) {
+        const WIDE: f32 = 0.62;
+        const SIDES: u32 = 7;
+        let n = self.stations.len();
+        for side in 0..2 {
+            let sign = if side == 0 { 1.0 } else { -1.0 };
+            let points = self.rail_points(side);
+            let mut column = 0;
+            for i in 0..n {
+                let (Some(a), Some(b)) = (points[i], points[(i + 1) % n]) else { continue };
+                if self.stations[i].run_off[side] < 9.0 || a.distance(b) < 0.4 {
+                    continue;
+                }
+                let inward = self.stations[i].left * -sign;
+                let count = (a.distance(b) / WIDE).round().max(1.0) as u32;
+                for k in 0..count {
+                    let foot = a.lerp(b, (k as f32 + 0.5) / count as f32) + inward * 0.62;
+                    let first = self.objects.vertices.len() as u32;
+                    for s in 0..=SIDES {
+                        let (sin, cos) = (s as f32 / SIDES as f32 * TAU).sin_cos();
+                        let out = vec3(cos, 0.0, sin);
+                        for (up, radius) in [(-0.2, 0.33), (1.16, 0.33), (1.22, 0.24), (1.15, 0.0)] {
+                            self.objects.vertices.push(WorldVertex {
+                                position: (foot + out * radius + Vec3::Y * up).into(),
+                                normal: if radius > 0.3 { out } else { (out + Vec3::Y * 2.0).normalize() }.into(),
+                                road: [up, (column / 5) as f32, 0.0, 0.0],
+                                surface: surface::TYRES,
+                                beside: [0.0; 2],
+                            });
+                        }
+                    }
+                    for s in 0..SIDES {
+                        for level in 0..3 {
+                            let q = first + s * 4 + level;
+                            self.objects.indices.extend([q, q + 1, q + 5, q, q + 5, q + 4]);
+                        }
+                    }
+                    column += 1;
+                }
+            }
+        }
+    }
+
+    /// Tribuny: u startu a u nejpomalejších zatáček, pokud je tam místo.
+    fn place_stands(&self, trace: &Trace, track: &str) -> Vec<Stand> {
+        let n = self.stations.len();
+        let per_metre = n as f32 / self.length_m;
+        let mut corners: Vec<(usize, f32)> = find_corners(trace, track)
+            .iter()
+            .map(|corner| corner_facts(trace, corner).slowest)
+            .map(|slowest| (slowest, trace.speed[slowest.min(n)]))
+            .collect();
+        corners.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let mut wanted: Vec<(f32, f32)> = vec![(60.0, 110.0)];
+        wanted.extend(corners.iter().take(4).map(|(slowest, _)| (*slowest as f32 / per_metre - 45.0, 64.0)));
+
+        let mut stands: Vec<Stand> = Vec::new();
+        for (middle, length) in wanted {
+            let count = (length * per_metre) as i32;
+            let stations: Vec<usize> = (-count / 2..=count / 2)
+                .map(|k| ((middle * per_metre) as i32 + k).rem_euclid(n as i32) as usize)
+                .collect();
+            let best = [1.0, -1.0].into_iter().find_map(|sign| {
+                let side = usize::from(sign < 0.0);
+                let reach = stations.iter().map(|&i| self.edge(i, side)).fold(0.0, f32::max) + RAIL_GAP + 5.0;
+                let window = (150.0 * per_metre) as usize;
+                let free = stations.iter().all(|&i| {
+                    let s = &self.stations[i];
+                    [0.0, STAND_DEPTH].iter().all(|deep| {
+                        let place = s.centre + s.left * sign * (reach + deep);
+                        self.lookup.nearest_other(place, i, window) > 30.0
+                            && self.lookup.near(vec2(place.x, place.z)).is_none_or(|near| near.distance > reach - 2.0)
+                    })
+                });
+                free.then_some((sign, reach))
+            });
+            let taken = |i: usize| stands.iter().any(|s: &Stand| s.stations.contains(&i));
+            if let Some((sign, reach)) = best
+                && !stations.iter().any(|&i| taken(i))
+            {
+                stands.push(Stand { stations, sign, reach });
+            }
+        }
+        stands
+    }
+
+    /// Stupně s diváky, zadní stěna a střecha na sloupech.
+    fn build_stand(&mut self, stand: &Stand) {
+        let front = |world: &Self, i: usize| {
+            let s = &world.stations[i];
+            s.centre + s.left * stand.sign * stand.reach
+        };
+        let height = STAND_ROWS as f32 * 0.42 + 1.4;
+        for (k, pair) in stand.stations.windows(2).enumerate() {
+            let (a, b) = (front(self, pair[0]), front(self, pair[1]));
+            let away = self.stations[pair[0]].left * stand.sign;
+            let base = a.y.max(b.y) - 0.3;
+            let origin = vec3(a.x, base, a.z);
+            let forward = vec3(b.x - a.x, 0.0, b.z - a.z);
+            let length = forward.length();
+            let forward = forward.normalize_or(Vec3::Z);
+            // Stěna `cuboid`, na kterou se kouká z trati, má být ta první, proto je hloubka v ose „dopředu“.
+            let along = k as f32 * length;
+            for row in 0..STAND_ROWS {
+                let deep = row as f32 * STAND_ROW;
+                let top = 1.4 + row as f32 * 0.42;
+                let low = vec3(0.0, if row == 0 { -4.0 } else { top - 0.5 }, deep);
+                let high = vec3(length + 0.02, top, deep + STAND_ROW + 0.1);
+                self.objects.cuboid(origin, forward, away, low, high, surface::PLATE);
+                // Lidé sedí na stupni, jsou to obrázky na svislé ploše.
+                let seat = |x: f32, up: f32| WorldVertex {
+                    position: (origin + forward * x + away * (deep + 0.45) + Vec3::Y * (top + up)).into(),
+                    normal: (Vec3::Y * 0.5 - away).normalize().into(),
+                    road: [along + x, up, row as f32 + stand.reach, 0.0],
+                    surface: surface::CROWD,
+                    beside: [0.0; 2],
+                };
+                self.objects.quad([seat(0.0, 0.0), seat(length, 0.0), seat(length, 0.95), seat(0.0, 0.95)]);
+            }
+            let back = STAND_ROWS as f32 * STAND_ROW;
+            let (low, high) = (vec3(0.0, -4.0, back), vec3(length + 0.02, height + 3.0, back + 0.25));
+            self.objects.cuboid(origin, forward, away, low, high, surface::PLATE);
+            let (low, high) = (vec3(0.0, height + 3.0, 0.6), vec3(length + 0.02, height + 3.22, back + 0.6));
+            self.objects.cuboid(origin, forward, away, low, high, surface::POST);
+            let first = self.objects.vertices.len();
+            let (low, high) = (vec3(0.0, height + 2.75, 0.45), vec3(length + 0.02, height + 3.5, 0.6));
+            self.objects.cuboid(origin, forward, away, low, high, surface::BANNER);
+            for v in &mut self.objects.vertices[first..] {
+                v.road[0] += along;
+            }
+            if k.is_multiple_of(4) {
+                let post = (vec3(-0.09, 1.0, 3.2), vec3(0.09, height + 3.0, 3.38));
+                self.objects.cuboid(origin, forward, away, post.0, post.1, surface::POST);
             }
         }
     }
